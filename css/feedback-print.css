@@ -1,0 +1,114 @@
+/* css/feedback-print.css — Visuelt 1-sides A4 Feedbackark til Kraft & Test-Lab */
+.report-toolbar {
+  background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius-lg);
+  padding: 10px 14px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+.report-sheet {
+  width: 100%; max-width: 1040px; margin: 0 auto; background: #ffffff; color: #0f1d2d;
+  border: 1px solid #cbd5e1; border-radius: 14px; padding: 24px 28px; box-shadow: 0 8px 28px rgba(15, 29, 45, 0.08);
+}
+.fb-hero-header {
+  display: grid; grid-template-columns: 1fr auto; gap: 18px; align-items: center;
+  padding-bottom: 14px; border-bottom: 2.5px solid #0f1d2d; margin-bottom: 14px;
+}
+.fb-kicker { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: #0f5c8a; margin-bottom: 3px; }
+.fb-athlete-name { font-size: 24px; font-weight: 900; letter-spacing: -0.02em; color: #0f1d2d; margin: 0 0 6px; }
+.fb-meta-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.fb-meta-pill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 700; background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;
+}
+.rep-brand-logo { height: 64px; width: auto; max-height: 70px; max-width: 220px; object-fit: contain; display: block; }
+.fb-highlight-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.fb-kpi-card {
+  border: 1px solid #e2e8f0; border-radius: 10px; padding: 9px 12px;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%); border-left: 4px solid #0f5c8a;
+}
+.fb-kpi-card.is-pos { border-left-color: #16a34a; }
+.fb-kpi-card.is-neg { border-left-color: #dc2626; }
+.fb-kpi-lbl { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.03em; color: #64748b; }
+.fb-kpi-val { font-size: 18px; font-weight: 900; color: #0f1d2d; font-family: var(--font-mono); margin-top: 2px; }
+.fb-kpi-delta { font-size: 11px; font-weight: 800; margin-top: 2px; }
+.fb-kpi-delta.pos { color: #15803d; }
+.fb-kpi-delta.neg { color: #b91c1c; }
+.fb-kpi-delta.neu { color: #475569; }
+
+.fb-section-block { margin-bottom: 12px; border: 1px solid #cbd5e1; border-radius: 10px; overflow: hidden; break-inside: avoid; }
+.fb-sec-head {
+  padding: 6px 12px; font-size: 12.2px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
+  color: #ffffff; display: flex; justify-content: space-between; align-items: center;
+}
+.fb-sec-head.sec-basal { background: linear-gradient(90deg, #3f6212, #65a30d); }
+.fb-sec-head.sec-imtp  { background: linear-gradient(90deg, #991b1b, #dc2626); }
+.fb-sec-head.sec-jump  { background: linear-gradient(90deg, #075985, #0284c7); }
+.fb-sec-head.sec-dj    { background: linear-gradient(90deg, #334155, #64748b); }
+.fb-sec-head.sec-sprint{ background: linear-gradient(90deg, #92400e, #d97706); }
+.fb-sec-head.sec-cond  { background: linear-gradient(90deg, #166534, #16a34a); }
+.fb-sec-head.sec-other { background: linear-gradient(90deg, #5b21b6, #7c3aed); }
+
+.fb-table { width: 100%; border-collapse: collapse; font-size: 11.8px; }
+.fb-table th {
+  background: #f8fafc; color: #475569; font-weight: 800; font-size: 10.8px; text-transform: uppercase;
+  letter-spacing: 0.02em; padding: 5px 9px; border-bottom: 1px solid #cbd5e1; text-align: right;
+}
+.fb-table th:first-child { text-align: left; width: 32%; }
+.fb-table td {
+  padding: 5px 9px; border-bottom: 1px solid #eef2f6; text-align: right;
+  font-family: var(--font-mono); font-weight: 600; color: #0f1d2d;
+}
+.fb-table tr:last-child td { border-bottom: none; }
+.fb-table td:first-child { text-align: left; font-family: var(--font-sans); font-weight: 700; color: #1e293b; }
+.fb-table tr:nth-child(even) { background: #fafbfd; }
+
+.fb-delta-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 800; }
+.fb-delta-pill.is-good { background: #dcfce7; color: #166534; }
+.fb-delta-pill.is-bad  { background: #fee2e2; color: #991b1b; }
+.fb-delta-pill.is-neutral { background: #f1f5f9; color: #475569; }
+.fb-spark-cell { width: 96px; vertical-align: middle; }
+.fb-comment-card {
+  margin-top: 10px; padding: 9px 12px; border-radius: 8px; background: #f8fafc;
+  border: 1px solid #cbd5e1; border-left: 4px solid #0f5c8a; font-size: 12px; line-height: 1.45; break-inside: avoid;
+}
+@media print {
+  @page { size: A4 portrait; margin: 6mm; }
+  .no-print { display: none !important; }
+  html, body {
+    background: #ffffff !important; font-size: 10px !important; margin: 0 !important; padding: 0 !important;
+    -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;
+  }
+  .app-shell { max-width: 100% !important; padding: 0 !important; margin: 0 !important; }
+  .sub-panel { display: none !important; }
+  .sub-panel.active { display: block !important; margin: 0 !important; }
+  .report-sheet { border: none !important; box-shadow: none !important; padding: 4px 6px !important; max-width: 100% !important; }
+  .fb-highlight-strip { gap: 6px !important; margin-bottom: 8px !important; }
+  .fb-kpi-card { padding: 5px 8px !important; }
+  .fb-kpi-val { font-size: 14px !important; }
+  .fb-section-block { margin-bottom: 6px !important; }
+  .fb-sec-head { padding: 4px 9px !important; font-size: 10.5px !important; }
+  .fb-table th, .fb-table td { padding: 3px 7px !important; font-size: 10px !important; }
+}
+
+/* ===== v28: Batch Team Feedback Print Mount ===== */
+#batchPrintMount {
+  display: none;
+}
+.batch-print-page {
+  break-after: page;
+  page-break-after: always;
+}
+.batch-print-page:last-child {
+  break-after: auto;
+  page-break-after: auto;
+}
+@media print {
+  body.is-batch-printing .app-shell,
+  body.is-batch-printing .modal-backdrop {
+    display: none !important;
+  }
+  body.is-batch-printing #batchPrintMount {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+}

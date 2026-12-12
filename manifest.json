@@ -1,0 +1,20 @@
+{
+  "name": "Kraft & Test-Lab — Fysiologisk Testcenter",
+  "short_name": "Kraft Test-Lab",
+  "description": "Testcenter-værktøj til hold- & disciplinpakker, kraftplatform (.acp IMTP, CMJ, Drop Jump), iPad gulvtest og visuelle feedbackark.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f2f5f9",
+  "theme_color": "#0f1d2d",
+  "lang": "da",
+  "icons": [
+    {
+      "src": "assets/pwa-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
