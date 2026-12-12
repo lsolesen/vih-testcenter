@@ -3,7 +3,9 @@ import {
   STORAGE_KEY,
   STATIC_DEFAULT_LOGO_CANDIDATES,
   loadState,
+  hydrateStateFromIndexedDb,
   saveState,
+  flushSaveStateNow,
   ensureLabSettings,
   buildSeedAthletes,
   createNewTestSession,
@@ -13,8 +15,8 @@ import {
   parseAthleteTags,
   recomputeTestSessionMetrics,
   uid
-} from "./storage.js?v=35";
-import { installGlobalFocusGuard } from "./focus-guard.js?v=35";
+} from "./storage.js?v=43";
+import { installGlobalFocusGuard } from "./focus-guard.js?v=43";
 import {
   loadCloudConfig,
   saveCloudConfig,
@@ -29,24 +31,24 @@ import {
   unmarkAthleteDeleted,
   signInWithGoogle,
   signOutFromGoogle
-} from "./cloud-sync.js?v=35";
+} from "./cloud-sync.js?v=43";
 import {
   isIpadHelperMode,
   initIpadHelperMode,
   openHostIpadQrModal,
   cleanupExpiredLiveCaptures,
   buildFirestoreSecurityRulesSnippet
-} from "./ipad-helper.js?v=35";
+} from "./ipad-helper.js?v=43";
 
-import { renderDataView } from "./views/data-view.js?v=35";
-import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=35";
-import { renderProfileView } from "./views/profile-view.js?v=35";
-import { renderOverviewReportView } from "./views/overview-report-view.js?v=35";
-import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=35";
-import { mergeAthletesInState } from "./ezejump-importer.js?v=35";
-import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=35";
-import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=35";
-import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=35";
+import { renderDataView } from "./views/data-view.js?v=43";
+import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=43";
+import { renderProfileView } from "./views/profile-view.js?v=43";
+import { renderOverviewReportView } from "./views/overview-report-view.js?v=43";
+import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=43";
+import { mergeAthletesInState } from "./ezejump-importer.js?v=43";
+import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=43";
+import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=43";
+import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=43";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -175,7 +177,16 @@ function persistAndSync({ athlete = null, athletes = [], syncMeta = false, reren
   if (rerender) renderApp();
 }
 
+let _lastDatalistSig = "";
 function updateDatalists() {
+  const sig = [
+    (state.labSettings?.knownTesters || []).join("|"),
+    (state.labSettings?.knownEquipmentByCat?.force_plate || []).join("|"),
+    (state.labSettings?.knownEquipmentByCat?.timing || []).join("|"),
+    (state.labSettings?.knownGroups || []).join("|")
+  ].join("::");
+  if (sig === _lastDatalistSig) return;
+  _lastDatalistSig = sig;
   const fill = (id, arr) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = (arr || []).map((v) => `<option value="${esc(v)}"></option>`).join("");
@@ -413,6 +424,10 @@ export function renderApp() {
         openTeamsMergeForTeam(teamId);
         navigateTo({ hub: "teams" });
       },
+      onJumpToTeamRosterImport: (teamId) => {
+        openTeamImportDrawer(teamId, "roster");
+        navigateTo({ hub: "teams" });
+      },
       onOpenTrashModal: () => {
         refreshSettingsModalUi();
         const modal = document.getElementById("cloudSettingsModal");
@@ -520,12 +535,17 @@ function setupAthleteSearchDropdown() {
   const renderMenu = (query = "") => {
     const q = query.trim().toLowerCase();
     const list = getVisibleAthletes().filter((a) => !q || `${a.profile?.name} ${a.profile?.groupTag}`.toLowerCase().includes(q));
-    let html = list.map((a) => `
+    const MAX_DD = 80;
+    const shown = list.length > MAX_DD ? list.slice(0, MAX_DD) : list;
+    let html = shown.map((a) => `
       <button type="button" class="athlete-dd-option ${a.id === state.activeAthleteId ? "active" : ""}" data-ddpick="${esc(a.id)}">
         <span>${esc(a.profile?.name)}</span>
         <span class="help-text" style="font-size:11px;">${esc(a.profile?.groupTag || "")}</span>
       </button>
     `).join("");
+    if (list.length > MAX_DD) {
+      html += `<div class="help-text" style="padding:6px 10px;font-size:11px;border-top:1px dashed #e2e8f0;">Viser ${MAX_DD} af ${list.length} — skriv i søgefeltet for at indsnævre...</div>`;
+    }
 
     if (q && !list.some((a) => (a.profile?.name || "").toLowerCase() === q)) {
       html += `<button type="button" class="athlete-dd-option athlete-dd-create" id="quickCreateAthBtn">+ Opret ny udøver "${esc(query.trim())}"</button>`;
@@ -615,11 +635,15 @@ function saveUserFormModal() {
       },
       tests: []
     };
-    targetAth.tests.push(createNewTestSession(targetAth, state.labSettings));
+    const inheritedPlanned = syncTeamPlannedRoundsForAllTags(targetAth, state.labSettings);
+    if (!inheritedPlanned && !targetAth.tests.length) {
+      targetAth.tests.push(createNewTestSession(targetAth, state.labSettings));
+    }
     state.athletes.push(targetAth);
     state.activeAthleteId = targetAth.id;
-    state.activeTestId = targetAth.tests[0].id;
+    state.activeTestId = targetAth.tests[targetAth.tests.length - 1]?.id || null;
   }
+  syncTeamPlannedRoundsForAllTags(targetAth, state.labSettings);
 
   document.getElementById("userFormModal").classList.add("hidden");
   persistAndSync({ athlete: targetAth, rerender: true });
@@ -926,11 +950,18 @@ function renderTrashList() {
   const box = document.getElementById("trashListContainer");
   const aList = state.trash?.athletes || [];
   const tList = state.trash?.tests || [];
-  if (!aList.length && !tList.length) {
+  const rList = state.trash?.rounds || [];
+  if (!aList.length && !tList.length && !rList.length) {
     box.innerHTML = `<p class="help-text">Papirkurven er tom.</p>`;
     return;
   }
   box.innerHTML = `
+    ${rList.map((item) => `
+      <div class="user-list-item mb-8">
+        <div><strong>📅 Planlagt testrunde: ${esc(item.plannedRound?.roundLabel || "Testrunde")}</strong> — 🏟️ ${esc(item.teamName || "Hold")}</div>
+        <button type="button" class="btn btn-secondary btn-xs" data-rest-rnd="${esc(item.trashId)}">↩ Gendan planlagt runde</button>
+      </div>
+    `).join("")}
     ${aList.map((item) => `
       <div class="user-list-item mb-8">
         <div><strong>👤 ${esc(item.athlete?.profile?.name)}</strong> <span class="help-text">(${(item.athlete?.tests || []).length} testrunder)</span></div>
@@ -978,6 +1009,21 @@ function renderTrashList() {
       refreshSettingsModalUi();
     };
   });
+
+  box.querySelectorAll("[data-rest-rnd]").forEach((btn) => {
+    btn.onclick = () => {
+      const idx = (state.trash.rounds || []).findIndex((x) => x.trashId === btn.dataset.restRnd);
+      if (idx === -1) return;
+      const [item] = state.trash.rounds.splice(idx, 1);
+      const tm = (state.labSettings?.teams || []).find((t) => t.id === item.teamId || t.name === item.teamName);
+      if (tm && item.plannedRound) {
+        upsertPlannedRoundOnTeam(tm, item.plannedRound);
+        persistAndSync({ syncMeta: true, rerender: true });
+      }
+      renderTrashList();
+      refreshSettingsModalUi();
+    };
+  });
 }
 
 async function bootCloud() {
@@ -1002,6 +1048,14 @@ async function bootCloud() {
         }
       }
       if (meta.labSettingsSync) {
+        const beforeSig = JSON.stringify({
+          t: state.labSettings.teams,
+          d: state.labSettings.disciplines,
+          c: state.labSettings.customTestModules,
+          tc: state.labSettings.knownTeamCategories,
+          dm: state.labSettings.dismissedMergePairs,
+          dn: state.labSettings.doNotMergeIds
+        });
         if (meta.labSettingsSync.teams?.length) state.labSettings.teams = meta.labSettingsSync.teams;
         if (meta.labSettingsSync.disciplines?.length) state.labSettings.disciplines = meta.labSettingsSync.disciplines;
         if (meta.labSettingsSync.customTestModules?.length) state.labSettings.customTestModules = meta.labSettingsSync.customTestModules;
@@ -1010,7 +1064,15 @@ async function bootCloud() {
         if (Array.isArray(meta.labSettingsSync.knownTeamCategories)) state.labSettings.knownTeamCategories = Array.from(new Set([...(state.labSettings.knownTeamCategories || []), ...meta.labSettingsSync.knownTeamCategories]));
         if (Array.isArray(meta.labSettingsSync.dismissedMergePairs)) state.labSettings.dismissedMergePairs = Array.from(new Set([...(state.labSettings.dismissedMergePairs || []), ...meta.labSettingsSync.dismissedMergePairs]));
         if (Array.isArray(meta.labSettingsSync.doNotMergeIds)) state.labSettings.doNotMergeIds = Array.from(new Set([...(state.labSettings.doNotMergeIds || []), ...meta.labSettingsSync.doNotMergeIds]));
-        changed = true;
+        const afterSig = JSON.stringify({
+          t: state.labSettings.teams,
+          d: state.labSettings.disciplines,
+          c: state.labSettings.customTestModules,
+          tc: state.labSettings.knownTeamCategories,
+          dm: state.labSettings.dismissedMergePairs,
+          dn: state.labSettings.doNotMergeIds
+        });
+        if (afterSig !== beforeSig) changed = true;
       }
       if (changed) {
         saveState(state);
@@ -1021,13 +1083,19 @@ async function bootCloud() {
       let changed = false;
       const delSet = new Set((state.deletedIds?.athletes || []).map(String));
       const delTSet = new Set((state.deletedIds?.tests || []).map(String));
+      // O(N) index map instead of O(N^2) findIndex across 1,000+ athletes!
+      const idxById = new Map();
+      for (let i = 0; i < state.athletes.length; i++) {
+        idxById.set(state.athletes[i].id, i);
+      }
       for (const rAth of remoteAthletes) {
         if (!rAth?.id || delSet.has(String(rAth.id))) continue;
         if (Array.isArray(rAth.tests) && delTSet.size > 0) {
           rAth.tests = rAth.tests.filter((t) => !delTSet.has(String(t?.id)));
         }
-        const idx = state.athletes.findIndex((a) => a.id === rAth.id);
-        if (idx === -1) {
+        const idx = idxById.get(rAth.id);
+        if (idx === undefined) {
+          idxById.set(rAth.id, state.athletes.length);
           state.athletes.push(rAth);
           changed = true;
         } else if ((Number(rAth.updatedAt) || 0) > (Number(state.athletes[idx].updatedAt) || 0)) {
@@ -1044,51 +1112,141 @@ async function bootCloud() {
   cleanupExpiredLiveCaptures();
 }
 
+const CURRENT_APP_VERSION = "v43";
+
+function showTemporaryAppToast(htmlMsg, { bg = "#0f1d2d", border = "#22c55e", durationMs = 5200 } = {}) {
+  const existing = document.getElementById("appConfirmToast");
+  if (existing) existing.remove();
+  const toast = document.createElement("div");
+  toast.id = "appConfirmToast";
+  toast.className = "pwa-update-banner no-print";
+  toast.style.background = bg;
+  toast.style.borderColor = border;
+  toast.innerHTML = `
+    <div class="pwa-upd-content"><span class="pwa-upd-dot" style="background:${border};"></span><span>${htmlMsg}</span></div>
+    <div class="pwa-upd-actions">
+      <button type="button" class="pwa-upd-close" aria-label="Luk">✕</button>
+    </div>
+  `;
+  document.body.appendChild(toast);
+  toast.querySelector(".pwa-upd-close").onclick = () => toast.remove();
+  if (durationMs > 0) {
+    setTimeout(() => { if (toast.isConnected) toast.remove(); }, durationMs);
+  }
+}
+
+async function performHardAppUpdate(btnEl = null) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "⏳ Rydder cache & opdaterer...";
+  }
+  showTemporaryAppToast("<strong>⏳ Opdaterer app...</strong> Rydder gammel fil-cache og henter nyeste version fra serveren (dine data bevares).", {
+    border: "#38bdf8",
+    durationMs: 12000
+  });
+
+  try {
+    flushSaveStateNow(state);
+  } catch {}
+
+  let detectedServerVer = "";
+  try {
+    const resp = await fetch(`./index.html?_upd=${Date.now()}`, { cache: "reload" });
+    if (resp.ok) {
+      const txt = await resp.text();
+      const m = txt.match(/mono">(v\d+)<\/span>/i) || txt.match(/app\.js\?v=(\d+)/i);
+      if (m) detectedServerVer = m[1].startsWith("v") ? m[1] : `v${m[1]}`;
+    }
+  } catch {}
+
+  try {
+    if ("serviceWorker" in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+    }
+  } catch {}
+
+  try {
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+    }
+  } catch {}
+
+  try {
+    sessionStorage.setItem("force_app_updated_flag", JSON.stringify({
+      fromVer: CURRENT_APP_VERSION,
+      toVer: detectedServerVer || CURRENT_APP_VERSION,
+      at: Date.now()
+    }));
+  } catch {}
+
+  // Giv browseren et kort øjeblik til at slippe den gamle Service Worker før reload, så CSS/JS altid hentes rent
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.set("_v", String(Date.now()));
+  window.location.replace(nextUrl.toString());
+}
+
 function registerPwaServiceWorker() {
+  // Clean cache-busting `_v` param from URL after hard update & display clear confirmation toast!
+  try {
+    const curUrl = new URL(window.location.href);
+    if (curUrl.searchParams.has("_v")) {
+      curUrl.searchParams.delete("_v");
+      history.replaceState(history.state, "", curUrl.pathname + curUrl.search + curUrl.hash);
+    }
+    const rawUpd = sessionStorage.getItem("force_app_updated_flag");
+    if (rawUpd) {
+      sessionStorage.removeItem("force_app_updated_flag");
+      const info = JSON.parse(rawUpd);
+      if (info && Date.now() - (info.at || 0) < 30000) {
+        const sameVer = info.fromVer === CURRENT_APP_VERSION;
+        showTemporaryAppToast(
+          sameVer
+            ? `<strong>✓ App-cache ryddet og genindlæst!</strong> Du kører på nyeste version (<strong>${CURRENT_APP_VERSION}</strong>).`
+            : `<strong>✓ Opdateret fra ${info.fromVer} til ${CURRENT_APP_VERSION}!</strong> Nyeste version er nu aktiv.`,
+          { border: "#22c55e", durationMs: 6500 }
+        );
+      }
+    }
+  } catch {}
+
+  // Always wire the manual update button immediately (even if Service Worker is disabled or offline)
+  const manualBtn = document.getElementById("manualCheckAppUpdateBtn");
+  if (manualBtn) {
+    manualBtn.onclick = () => performHardAppUpdate(manualBtn);
+  }
+
   if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-  navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+  navigator.serviceWorker.register("./sw.js?v=43", { updateViaCache: "none" }).then((reg) => {
     reg.update().catch(() => {});
-    const showUpdateToast = (worker) => {
+    const showUpdateToast = () => {
       if (document.getElementById("pwaUpdateToast")) return;
       const toast = document.createElement("div");
       toast.id = "pwaUpdateToast";
       toast.className = "pwa-update-banner no-print";
       toast.innerHTML = `
-        <div class="pwa-upd-content"><span class="pwa-upd-dot"></span><span><strong>Ny version klar</strong> — klik for at opdatere</span></div>
+        <div class="pwa-upd-content"><span class="pwa-upd-dot"></span><span><strong>Ny version klar</strong> — klik for at aktivere med det samme</span></div>
         <div class="pwa-upd-actions">
           <button type="button" id="pwaApplyUpdBtn" class="pwa-upd-btn">Opdatér nu</button>
           <button type="button" id="pwaDismissUpdBtn" class="pwa-upd-close">✕</button>
         </div>
       `;
       document.body.appendChild(toast);
-      toast.querySelector("#pwaApplyUpdBtn").onclick = () => worker.postMessage({ type: "SKIP_WAITING" });
+      toast.querySelector("#pwaApplyUpdBtn").onclick = () => performHardAppUpdate(toast.querySelector("#pwaApplyUpdBtn"));
       toast.querySelector("#pwaDismissUpdBtn").onclick = () => toast.remove();
     };
 
-    if (reg.waiting) showUpdateToast(reg.waiting);
+    if (reg.waiting) showUpdateToast();
     reg.addEventListener("updatefound", () => {
       const nw = reg.installing;
       if (!nw) return;
       nw.addEventListener("statechange", () => {
-        if (nw.state === "installed" && navigator.serviceWorker.controller) showUpdateToast(nw);
+        if (nw.state === "installed" && navigator.serviceWorker.controller) showUpdateToast();
       });
     });
-
-    const manualBtn = document.getElementById("manualCheckAppUpdateBtn");
-    if (manualBtn) {
-      manualBtn.onclick = async () => {
-        await reg.update();
-        window.location.reload();
-      };
-    }
   }).catch(() => {});
-
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (refreshing) return;
-    refreshing = true;
-    window.location.reload();
-  });
 }
 
 // ==================== BOOTSTRAP ====================
@@ -1199,7 +1357,14 @@ function registerPwaServiceWorker() {
   });
 
   renderApp();
-  bootCloud();
+  void (async () => {
+    const res = await hydrateStateFromIndexedDb(state);
+    if (res?.hydratedFromIdb && res.state) {
+      state = res.state;
+      renderApp();
+    }
+    bootCloud();
+  })();
 })();
 
 // ==================== FOOL-PROOF DEEP JSON MERGE (ATHLETE + ROUND + METRIC LEVEL) ====================
@@ -1215,20 +1380,79 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
     return new Set(arr.map((t) => norm(t)).filter(Boolean));
   };
 
+  const extractSeasonYears = (ath) => {
+    const yrs = new Set();
+    for (const t of ath?.tests || []) {
+      const m = String(t?.date || "").match(/^(\d{4})-/);
+      if (m) yrs.add(parseInt(m[1], 10));
+    }
+    for (const tg of getTagSet(ath?.profile)) {
+      const m2 = tg.match(/\b(\d{2})\s*[/\-]\s*(\d{2})\b/);
+      if (m2) {
+        const y1 = parseInt(m2[1], 10);
+        const y2 = parseInt(m2[2], 10);
+        if (y2 === (y1 + 1) % 100) {
+          yrs.add(y1 >= 70 ? 1900 + y1 : 2000 + y1);
+          yrs.add(y2 >= 70 ? 1900 + y2 : 2000 + y2);
+        }
+      }
+      const m4 = tg.match(/\b(19\d{2}|20\d{2})\b/);
+      if (m4) yrs.add(parseInt(m4[1], 10));
+    }
+    return Array.from(yrs).sort((a, b) => a - b);
+  };
+
+  const hasConflictingDob = (a, b) => {
+    const d1 = String(a?.profile?.dob || "").trim();
+    const d2 = String(b?.profile?.dob || "").trim();
+    return Boolean(d1 && d2 && d1 !== d2);
+  };
+
+  const isShortInitialName = (nameStr) => {
+    const toks = norm(nameStr).split(" ").filter(Boolean);
+    if (toks.length < 2) return true;
+    const last = toks[toks.length - 1];
+    return last.length <= 1;
+  };
+
+  const areYearsCompatible = (a, b, maxGapYears = 2) => {
+    const ya = extractSeasonYears(a);
+    const yb = extractSeasonYears(b);
+    if (!ya.length || !yb.length) return true;
+    let minDiff = Infinity;
+    for (const x of ya) {
+      for (const y of yb) {
+        const diff = Math.abs(x - y);
+        if (diff < minDiff) minDiff = diff;
+      }
+    }
+    return minDiff <= maxGapYears;
+  };
+
   const findMatchingAthlete = (incAth) => {
-    // 1. Exact ID match
+    // 1. Exact ID match (still guard against conflicting DOBs or huge year gaps if an old import reused an ID)
     if (incAth.id) {
       const byId = targetState.athletes.find((a) => a.id === incAth.id);
-      if (byId) return byId;
+      if (byId && !hasConflictingDob(byId, incAth)) return byId;
     }
     const incName = norm(incAth.profile?.name);
     if (!incName) return null;
     const incTags = getTagSet(incAth.profile);
+    const incDob = String(incAth.profile?.dob || "").trim();
 
-    // 2. Same normalized name + overlapping team/tag
+    // 2. Same normalized name + exact same DOB
+    if (incDob) {
+      const byNameAndDob = targetState.athletes.find(
+        (a) => norm(a.profile?.name) === incName && String(a.profile?.dob || "").trim() === incDob
+      );
+      if (byNameAndDob) return byNameAndDob;
+    }
+
+    // 3. Same normalized name + overlapping team/tag (with DOB guard)
     if (incTags.size > 0) {
       const byNameAndTag = targetState.athletes.find((a) => {
         if (norm(a.profile?.name) !== incName) return false;
+        if (hasConflictingDob(a, incAth)) return false;
         const exTags = getTagSet(a.profile);
         for (const t of incTags) {
           if (exTags.has(t)) return true;
@@ -1238,11 +1462,18 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       if (byNameAndTag) return byNameAndTag;
     }
 
-    // 3. Unique exact name + same discipline fallback
+    // 4. Fallback: NEVER auto-merge short initial-only names (e.g. "Mads L") without shared tag/DOB,
+    //    and NEVER auto-merge across different school cohorts (> 2 years apart)!
+    if (isShortInitialName(incName)) return null;
+
     const incDisc = incAth.profile?.disciplineId || "";
-    const sameNamePool = targetState.athletes.filter(
-      (a) => norm(a.profile?.name) === incName && (!incDisc || !a.profile?.disciplineId || a.profile.disciplineId === incDisc)
-    );
+    const sameNamePool = targetState.athletes.filter((a) => {
+      if (norm(a.profile?.name) !== incName) return false;
+      if (hasConflictingDob(a, incAth)) return false;
+      if (incDisc && a.profile?.disciplineId && a.profile.disciplineId !== incDisc) return false;
+      if (!areYearsCompatible(a, incAth, 2)) return false;
+      return true;
+    });
     if (sameNamePool.length === 1) return sameNamePool[0];
     return null;
   };
@@ -1384,12 +1615,19 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
   for (const incTm of incoming.labSettings?.teams || []) {
     if (!incTm?.name) continue;
     const incTag = norm(incTm.tag || incTm.name);
-    const exists = targetState.labSettings.teams.some(
+    const existingTm = targetState.labSettings.teams.find(
       (t) => t.id === incTm.id || norm(t.tag || t.name) === incTag
     );
-    if (!exists) {
+    if (!existingTm) {
       targetState.labSettings.teams.push(incTm);
       stats.teamsAdded++;
+    } else {
+      if (!existingTm.teamCategory && incTm.teamCategory) existingTm.teamCategory = incTm.teamCategory;
+      if (Array.isArray(incTm.plannedRounds)) {
+        for (const pr of incTm.plannedRounds) {
+          upsertPlannedRoundOnTeam(existingTm, pr);
+        }
+      }
     }
   }
   if (Array.isArray(incoming.labSettings?.disciplines)) {

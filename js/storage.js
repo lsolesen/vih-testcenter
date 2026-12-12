@@ -1,5 +1,5 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial } from "./acp-parser.js?v=35";
+import { analyzeForceTrial } from "./acp-parser.js?v=43";
 
 export const STORAGE_KEY = "force_lab_state_v1";
 
@@ -1052,6 +1052,7 @@ export function recomputeTestSessionMetrics(session, labSettings = null) {
   }
   m.yoyo_ir2_vo2 = ir2M !== null && ir2M > 0 ? +(ir2M * 0.0136 + 45.3).toFixed(1) : null;
 
+  session._metricsReadyV36 = true;
   return session;
 }
 
@@ -1375,7 +1376,8 @@ export function ensureLabSettings(state) {
       doNotMergeIds: Array.isArray(state.labSettings.doNotMergeIds) ? state.labSettings.doNotMergeIds : []
     };
   }
-  if (!state.trash) state.trash = { athletes: [], tests: [] };
+  if (!state.trash) state.trash = { athletes: [], tests: [], rounds: [] };
+  if (!Array.isArray(state.trash.rounds)) state.trash.rounds = [];
   if (!state.deletedIds) state.deletedIds = { athletes: [], tests: [] };
 
   // One-time cleanup of old "(Springmåtte-pakke)" / "(Kraftplatform-pakke)" suffixes — NEVER override user discipline names again!
@@ -1406,6 +1408,37 @@ export function ensureLabSettings(state) {
       if (!tm.customModules.length) tm.customModules = null;
     } else {
       tm.customModules = null;
+    }
+    if (!Array.isArray(tm.plannedRounds)) {
+      tm.plannedRounds = [];
+    } else {
+      const seenKeys = new Set();
+      tm.plannedRounds = tm.plannedRounds
+        .filter((pr) => pr && String(pr.roundLabel || pr.name || "").trim())
+        .map((pr) => {
+          const lbl = String(pr.roundLabel || pr.name || "Test #1").trim();
+          return {
+            id: pr.id || uid("pround"),
+            roundLabel: lbl,
+            name: String(pr.name || lbl).trim(),
+            date: String(pr.date || "").trim(),
+            tester: String(pr.tester || "").trim(),
+            activeModules: Array.isArray(pr.activeModules)
+              ? pr.activeModules.filter((id) => Boolean(getModuleById(id, state.labSettings)))
+              : [],
+            ipadModules: Array.isArray(pr.ipadModules) ? [...pr.ipadModules] : null,
+            allowedJrVariants: Array.isArray(pr.allowedJrVariants) && pr.allowedJrVariants.length
+              ? [...pr.allowedJrVariants]
+              : undefined,
+            updatedAt: Number(pr.updatedAt) || Date.now()
+          };
+        })
+        .filter((pr) => {
+          const k = pr.roundLabel.toLowerCase();
+          if (seenKeys.has(k)) return false;
+          seenKeys.add(k);
+          return true;
+        });
     }
   }
 
@@ -1511,7 +1544,16 @@ export function ensureLabSettings(state) {
       if (Array.isArray(t.activeModules) && t.activeModules.includes("strength_pull")) {
         t.activeModules = Array.from(new Set(t.activeModules.map((id) => (id === "strength_pull" ? "imtp" : id))));
       }
-      recomputeTestSessionMetrics(t, state.labSettings);
+      const needsLegacyFix =
+        !t.metrics ||
+        typeof t.metrics !== "object" ||
+        t.metrics.cmj_height !== undefined ||
+        t.metrics.jump_reach_cm !== undefined ||
+        t.metrics.pull_strength_kg !== undefined ||
+        !t._metricsReadyV36;
+      if (needsLegacyFix) {
+        recomputeTestSessionMetrics(t, state.labSettings);
+      }
     }
   }
 
@@ -1529,6 +1571,98 @@ export function ensureLabSettings(state) {
   return state;
 }
 
+const IDB_DB_NAME = "force_spring_test_lab_idb";
+const IDB_STORE_NAME = "app_state_store";
+const IDB_STATE_KEY = "primary_state";
+let _idbDbPromise = null;
+let _idbReadyCache = null;
+
+function openIdbDatabase() {
+  if (typeof window === "undefined" || !("indexedDB" in window)) return Promise.resolve(null);
+  if (_idbDbPromise) return _idbDbPromise;
+  _idbDbPromise = new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_DB_NAME, 1);
+      req.onupgradeneeded = (ev) => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+          db.createObjectStore(IDB_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        _idbDbPromise = null;
+        resolve(null);
+      };
+    } catch {
+      _idbDbPromise = null;
+      resolve(null);
+    }
+  });
+  return _idbDbPromise;
+}
+
+export async function readStateFromIndexedDb() {
+  const db = await openIdbDatabase();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readonly");
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const req = store.get(IDB_STATE_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function writeStateToIndexedDb(stateObj) {
+  if (!stateObj) return false;
+  const db = await openIdbDatabase();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const req = store.put(stateObj, IDB_STATE_KEY);
+      req.onsuccess = () => {
+        _idbReadyCache = stateObj;
+        resolve(true);
+      };
+      req.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function buildCompactLocalStoragePointer(stateObj) {
+  // Keep lightweight settings/meta in localStorage when full state is large so >5MB curve archives never hit QuotaExceededError!
+  try {
+    const slim = {
+      activeAthleteId: stateObj.activeAthleteId || null,
+      activeTestId: stateObj.activeTestId || null,
+      labSettings: stateObj.labSettings || {},
+      trash: {
+        athletes: [],
+        tests: [],
+        rounds: Array.isArray(stateObj.trash?.rounds) ? stateObj.trash.rounds : []
+      },
+      deletedIds: stateObj.deletedIds || { athletes: [], tests: [] },
+      _storedInIndexedDb: true,
+      athletes: []
+    };
+    const serialized = JSON.stringify(slim);
+    if (serialized.length < 1800000) {
+      localStorage.setItem(STORAGE_KEY, serialized);
+    }
+  } catch {
+    // Ignore localStorage quota limits when IndexedDB holds the full dataset
+  }
+}
+
 export function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -1539,30 +1673,117 @@ export function loadState() {
         activeAthleteId: athletes[0]?.id || null,
         activeTestId: athletes[0]?.tests?.[0]?.id || null,
         labSettings: seedSettings,
-        trash: { athletes: [], tests: [] },
+        trash: { athletes: [], tests: [], rounds: [] },
         deletedIds: { athletes: [], tests: [] },
         athletes
       });
-      saveState(initial);
+      saveState(initial, { immediate: true });
       return initial;
     }
-    return ensureLabSettings(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    return ensureLabSettings(parsed);
   } catch (err) {
     const athletes = buildSeedAthletes();
     return ensureLabSettings({
       activeAthleteId: athletes[0]?.id || null,
       activeTestId: athletes[0]?.tests?.[0]?.id || null,
       labSettings: JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS)),
-      trash: { athletes: [], tests: [] },
+      trash: { athletes: [], tests: [], rounds: [] },
       deletedIds: { athletes: [], tests: [] },
       athletes
     });
   }
 }
 
-export function saveState(state) {
+export async function hydrateStateFromIndexedDb(currentState) {
+  try {
+    const savedIdb = await readStateFromIndexedDb();
+    if (!savedIdb || typeof savedIdb !== "object") {
+      // One-time migration from localStorage into IndexedDB if localStorage already has athletes
+      if (Array.isArray(currentState?.athletes) && currentState.athletes.length > 0) {
+        await writeStateToIndexedDb(currentState);
+      }
+      return { state: currentState, hydratedFromIdb: false };
+    }
+    const normalized = ensureLabSettings(savedIdb);
+    // If localStorage had newer updates (e.g. from another tab or before IDB existed), keep the newer one
+    const curHasRealData = Array.isArray(currentState?.athletes) && currentState.athletes.length > 0 && !currentState._storedInIndexedDb;
+    const idbHasData = Array.isArray(normalized?.athletes) && normalized.athletes.length > 0;
+    if (idbHasData && (!curHasRealData || (normalized.athletes.length >= currentState.athletes.length))) {
+      return { state: normalized, hydratedFromIdb: true };
+    }
+    if (curHasRealData) {
+      await writeStateToIndexedDb(currentState);
+    }
+    return { state: currentState, hydratedFromIdb: false };
+  } catch {
+    return { state: currentState, hydratedFromIdb: false };
+  }
+}
+
+let _pendingSaveState = null;
+let _saveStateTimer = null;
+let _saveFlushListenersBound = false;
+
+function writeStateNow(target) {
+  if (!target) return;
+  if (!target?.labSettings) ensureLabSettings(target);
+  // Primary persistence: IndexedDB (handles multi-MB 200Hz force curves & 10-year histories comfortably)
+  void writeStateToIndexedDb(target);
+
+  // Secondary fast mirror: localStorage if under ~3.2 MB, otherwise lightweight pointer so QuotaExceededError never breaks saves
+  try {
+    const fullStr = JSON.stringify(target);
+    if (fullStr.length <= 3300000) {
+      localStorage.setItem(STORAGE_KEY, fullStr);
+    } else {
+      buildCompactLocalStoragePointer(target);
+    }
+  } catch {
+    buildCompactLocalStoragePointer(target);
+  }
+}
+
+export function flushSaveStateNow(explicitState = null) {
+  const target = explicitState || _pendingSaveState;
+  if (_saveStateTimer) {
+    clearTimeout(_saveStateTimer);
+    _saveStateTimer = null;
+  }
+  _pendingSaveState = null;
+  if (!target) return;
+  writeStateNow(target);
+}
+
+export function saveState(state, { immediate = false } = {}) {
+  if (!state) return;
   if (!state?.labSettings) ensureLabSettings(state);
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (err) { console.error(err); }
+  if (immediate || typeof window === "undefined") {
+    flushSaveStateNow(state);
+    return;
+  }
+  _pendingSaveState = state;
+  if (!_saveFlushListenersBound) {
+    _saveFlushListenersBound = true;
+    window.addEventListener("pagehide", () => flushSaveStateNow());
+    window.addEventListener("beforeunload", () => flushSaveStateNow());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushSaveStateNow();
+    });
+  }
+  if (_saveStateTimer) return;
+  _saveStateTimer = setTimeout(() => {
+    _saveStateTimer = null;
+    const toWrite = _pendingSaveState;
+    _pendingSaveState = null;
+    if (!toWrite) return;
+    const writeFn = () => writeStateNow(toWrite);
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(writeFn, { timeout: 500 });
+    } else {
+      writeFn();
+    }
+  }, 180);
 }
 
 
@@ -1637,4 +1858,127 @@ export function teamCategoryToDefaultAthleteCategory(teamCat) {
   if (c === "Gymnasium") return "Gymnasie";
   if (c === "Ekstern") return "Ekstern";
   return "Efterskoleelev";
+}
+
+
+export function upsertPlannedRoundOnTeam(team, roundSpec = {}, oldKeyLow = "") {
+  if (!team) return null;
+  if (!Array.isArray(team.plannedRounds)) team.plannedRounds = [];
+  const lbl = String(roundSpec.roundLabel || roundSpec.name || "Test #1").trim() || "Test #1";
+  const newKey = lbl.toLowerCase();
+  const matchKey = String(oldKeyLow || newKey).trim().toLowerCase();
+
+  let entry = team.plannedRounds.find((pr) => String(pr.roundLabel || pr.name || "").trim().toLowerCase() === matchKey)
+    || team.plannedRounds.find((pr) => String(pr.roundLabel || pr.name || "").trim().toLowerCase() === newKey);
+
+  if (!entry) {
+    entry = {
+      id: roundSpec.id || uid("pround"),
+      roundLabel: lbl,
+      name: roundSpec.name || lbl,
+      date: roundSpec.date || new Date().toISOString().slice(0, 10),
+      tester: roundSpec.tester || "",
+      activeModules: Array.isArray(roundSpec.activeModules) ? [...roundSpec.activeModules] : [],
+      ipadModules: Array.isArray(roundSpec.ipadModules) ? [...roundSpec.ipadModules] : null,
+      allowedJrVariants: Array.isArray(roundSpec.allowedJrVariants) ? [...roundSpec.allowedJrVariants] : undefined,
+      updatedAt: Date.now()
+    };
+    team.plannedRounds.push(entry);
+  } else {
+    entry.roundLabel = lbl;
+    entry.name = roundSpec.name || lbl;
+    if (roundSpec.date !== undefined) entry.date = roundSpec.date;
+    if (roundSpec.tester !== undefined) entry.tester = roundSpec.tester;
+    if (Array.isArray(roundSpec.activeModules)) entry.activeModules = [...roundSpec.activeModules];
+    if (roundSpec.ipadModules !== undefined) {
+      entry.ipadModules = Array.isArray(roundSpec.ipadModules) ? [...roundSpec.ipadModules] : null;
+    }
+    if (Array.isArray(roundSpec.allowedJrVariants)) {
+      entry.allowedJrVariants = [...roundSpec.allowedJrVariants];
+    }
+    entry.updatedAt = Date.now();
+  }
+
+  const dedup = [];
+  const seen = new Set();
+  for (const pr of team.plannedRounds) {
+    const k = String(pr.roundLabel || pr.name || "").trim().toLowerCase();
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    dedup.push(pr);
+  }
+  team.plannedRounds = dedup;
+  team.plannedRounds.sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+  return entry;
+}
+
+export function removePlannedRoundFromTeam(team, roundKeyLow) {
+  if (!team || !Array.isArray(team.plannedRounds)) return null;
+  const k = String(roundKeyLow || "").trim().toLowerCase();
+  const idx = team.plannedRounds.findIndex((pr) => String(pr.roundLabel || pr.name || "").trim().toLowerCase() === k);
+  if (idx === -1) return null;
+  const [removed] = team.plannedRounds.splice(idx, 1);
+  return removed;
+}
+
+export function syncPlannedRoundsToAthlete(ath, team, labSettings = null) {
+  if (!ath || !team || !Array.isArray(team.plannedRounds) || !team.plannedRounds.length) return false;
+  ath.tests = Array.isArray(ath.tests) ? ath.tests : [];
+  let addedAny = false;
+  for (const pr of team.plannedRounds) {
+    const lbl = String(pr.roundLabel || pr.name || "").trim();
+    if (!lbl) continue;
+    const rKey = lbl.toLowerCase();
+    const exists = ath.tests.some((t) => String(t.roundLabel || t.name || "").trim().toLowerCase() === rKey);
+    if (!exists) {
+      const prev = ath.tests[ath.tests.length - 1] || null;
+      const mods = Array.isArray(pr.activeModules) && pr.activeModules.length
+        ? [...pr.activeModules]
+        : getEffectiveModulesForTeam(team, labSettings);
+      const newT = {
+        id: uid("tst"),
+        updatedAt: Date.now(),
+        _metricsReadyV36: true,
+        name: `Test #${ath.tests.length + 1} — ${lbl}`,
+        roundLabel: lbl,
+        date: pr.date || new Date().toISOString().slice(0, 10),
+        weightKg: "",
+        heightCm: prev?.heightCm ?? "",
+        invalidTest: false,
+        equipment: { tester: pr.tester || labSettings?.lastTester || "" },
+        moduleEquipment: { ...(prev?.moduleEquipment || {}) },
+        jumpReachVariants: prev?.jumpReachVariants ? [...prev.jumpReachVariants] : ["jr_both_two_standing"],
+        ...(Array.isArray(pr.allowedJrVariants) && pr.allowedJrVariants.length ? { allowedJrVariants: [...pr.allowedJrVariants] } : {}),
+        activeModules: mods,
+        ...(Array.isArray(pr.ipadModules) ? { ipadModules: [...pr.ipadModules] } : {}),
+        metrics: {},
+        scalarTrials: {},
+        coupledTrials: {},
+        collapsedModules: [],
+        trialsByModule: {}
+      };
+      recomputeTestSessionMetrics(newT, labSettings);
+      ath.tests.push(newT);
+      addedAny = true;
+    }
+  }
+  if (addedAny) {
+    ath.tests.sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+    ath.updatedAt = Date.now();
+  }
+  return addedAny;
+}
+
+export function syncTeamPlannedRoundsForAllTags(ath, labSettings = null) {
+  if (!ath || !labSettings?.teams?.length) return false;
+  const aTagsLow = (ath.profile?.tags || []).map((t) => String(t || "").trim().toLowerCase()).filter(Boolean);
+  if (!aTagsLow.length) return false;
+  let changed = false;
+  for (const tm of labSettings.teams) {
+    const tgLow = String(tm.tag || tm.name || "").trim().toLowerCase();
+    if (tgLow && aTagsLow.includes(tgLow)) {
+      if (syncPlannedRoundsToAthlete(ath, tm, labSettings)) changed = true;
+    }
+  }
+  return changed;
 }

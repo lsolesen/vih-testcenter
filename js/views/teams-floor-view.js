@@ -15,14 +15,15 @@ import {
   inferTeamCategoryFromName,
   formatTeamCategoryBadge,
   teamCategoryToDefaultAthleteCategory,
+  syncPlannedRoundsToAthlete,
   getEffectiveTeamStartDate,
   isDefaultFloorIpadModule,
   normalizeSexValue,
   uid
-} from "../storage.js?v=35";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=35";
-import { attachDragSort } from "../dnd-sortable.js?v=35";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=35";
+} from "../storage.js?v=43";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
+import { attachDragSort } from "../dnd-sortable.js?v=43";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=43";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -30,11 +31,13 @@ import {
   buildSprintSplitsForModule,
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
+  parseTeamAcpBatchFiles,
+  isAcpFileList,
   findTeamMergeSuggestions,
   makeCanonicalMergePairKey,
   compareAthleteDobs,
   normName
-} from "../ezejump-importer.js?v=35";
+} from "../ezejump-importer.js?v=43";
 
 let activeSubTab = "teams_list"; // 'teams_list' | 'merge' | 'disciplines'
 
@@ -212,6 +215,54 @@ export function renderTeamsFloorView({
     (a) => !a.profile?.archived && (state.labSettings?.showExamples !== false || a.profile?.category !== "Eksempel")
   );
 
+  // O(N) single-pass index of members & earliest test date per team tag (eliminates O(Teams * Athletes) repeated scans!)
+  const membersByTagLow = new Map();
+  const earliestDateByTagLow = new Map();
+  for (const a of allActiveAthletes) {
+    const aTags = a.profile?.tags || [];
+    let athEarliest = "";
+    for (const tst of a.tests || []) {
+      const d = String(tst.date || "").slice(0, 10);
+      if (d.length === 10 && (!athEarliest || d < athEarliest)) athEarliest = d;
+    }
+    for (const rawT of aTags) {
+      const tl = String(rawT || "").toLowerCase();
+      if (!tl) continue;
+      let arr = membersByTagLow.get(tl);
+      if (!arr) { arr = []; membersByTagLow.set(tl, arr); }
+      arr.push(a);
+      if (athEarliest) {
+        const prevD = earliestDateByTagLow.get(tl);
+        if (!prevD || athEarliest < prevD) earliestDateByTagLow.set(tl, athEarliest);
+      }
+    }
+  }
+
+  const fastTeamStartDate = (tm) => {
+    if (!tm) return "";
+    if (tm.createdAt && /^\d{4}-\d{2}-\d{2}$/.test(String(tm.createdAt).trim())) {
+      return String(tm.createdAt).trim();
+    }
+    const tl = String(tm.tag || tm.name || "").toLowerCase();
+    const earliest = tl ? earliestDateByTagLow.get(tl) : "";
+    if (earliest) return earliest;
+    if (Array.isArray(tm.plannedRounds) && tm.plannedRounds.length) {
+      const prDates = tm.plannedRounds.map((pr) => String(pr.date || "").slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+      if (prDates.length) return prDates[0];
+    }
+    const m = String(tm.name || "").match(/\b(\d{2})\/(\d{2})\b/);
+    if (m) {
+      const yy = parseInt(m[1], 10);
+      return `${yy >= 70 ? 1900 + yy : 2000 + yy}-08-01`;
+    }
+    return "";
+  };
+
+  const startDateByTeamId = new Map();
+  for (const tm of teams) {
+    startDateByTeamId.set(tm.id, fastTeamStartDate(tm));
+  }
+
   const filteredTeams = teams.filter((tm) => {
     if (teamDiscFilter && tm.disciplineId !== teamDiscFilter) return false;
     if (teamCategoryFilter) {
@@ -234,7 +285,7 @@ export function renderTeamsFloorView({
     }
     if (teamSearchQuery) {
       const disc = getDisciplineById(tm.disciplineId, state.labSettings);
-      const effDate = getEffectiveTeamStartDate(tm, state);
+      const effDate = startDateByTeamId.get(tm.id) || "";
       const effCat = getEffectiveTeamCategory(tm);
       if (!`${tm.name} ${disc?.name || ""} ${effCat} ${effDate}`.toLowerCase().includes(teamSearchQuery.toLowerCase())) return false;
     }
@@ -244,45 +295,49 @@ export function renderTeamsFloorView({
       const cmp = String(a.name || "").localeCompare(String(b.name || ""), "da", { numeric: true, sensitivity: "base" });
       return teamSortDir === "asc" ? cmp : -cmp;
     }
-    const da = getEffectiveTeamStartDate(a, state) || "0000-00-00";
-    const db = getEffectiveTeamStartDate(b, state) || "0000-00-00";
+    const da = startDateByTeamId.get(a.id) || "0000-00-00";
+    const db = startDateByTeamId.get(b.id) || "0000-00-00";
     if (da !== db) {
       return teamSortDir === "asc" ? da.localeCompare(db) : db.localeCompare(da);
     }
     return String(a.name || "").localeCompare(String(b.name || ""), "da", { numeric: true, sensitivity: "base" });
   });
 
-  const mergeFilteredTeams = mergeCategoryFilter
-    ? teams.filter((tm) => {
-        const ec = getEffectiveTeamCategory(tm);
-        return mergeCategoryFilter === "__none__" ? !ec : ec === mergeCategoryFilter;
-      })
-    : teams;
-  if (selectedTeamForMerge !== "__all__" && !mergeFilteredTeams.some((t) => t.id === selectedTeamForMerge)) {
-    selectedTeamForMerge = "__all__";
-  }
-  const mergeScopeTeam = selectedTeamForMerge !== "__all__" ? mergeFilteredTeams.find((t) => t.id === selectedTeamForMerge) : null;
-  const mergePool = mergeScopeTeam
-    ? allActiveAthletes.filter((a) => (a.profile?.tags || []).some((t) => t.toLowerCase() === mergeScopeTeam.tag.toLowerCase()))
-    : (mergeCategoryFilter
-        ? allActiveAthletes.filter((a) => {
-            const aTags = (a.profile?.tags || []).map((t) => t.toLowerCase());
-            return mergeFilteredTeams.some((tm) => aTags.includes((tm.tag || tm.name || "").toLowerCase()));
-          })
-        : allActiveAthletes);
+  // ZERO duplicate scanning unless the user actually opens the "merge" tab!
+  let mergeFilteredTeams = teams;
+  let mergePool = [];
+  let mergeSuggestions = [];
+  let hiddenMergeSuggestions = [];
+  let lockedAthletesInScope = [];
+  let totalMergeSuggestionsAll = 0;
 
-  const mergeOpts = { labSettings: state.labSettings };
-  const mergeSuggestions = activeSubTab === "merge" ? findTeamMergeSuggestions(mergePool, mergeOpts) : [];
-  const allMergeSuggestionsIncDismissed = activeSubTab === "merge"
-    ? findTeamMergeSuggestions(mergePool, { ...mergeOpts, includeDismissed: true })
-    : [];
-  const hiddenMergeSuggestions = activeSubTab === "merge"
-    ? allMergeSuggestionsIncDismissed.filter((s) => s.isDismissedPair || s.isLockedPerson)
-    : [];
-  const lockedAthletesInScope = activeSubTab === "merge"
-    ? mergePool.filter((a) => (state.labSettings?.doNotMergeIds || []).includes(String(a.id)))
-    : [];
-  const totalMergeSuggestionsAll = findTeamMergeSuggestions(allActiveAthletes, mergeOpts).length;
+  if (activeSubTab === "merge") {
+    mergeFilteredTeams = mergeCategoryFilter
+      ? teams.filter((tm) => {
+          const ec = getEffectiveTeamCategory(tm);
+          return mergeCategoryFilter === "__none__" ? !ec : ec === mergeCategoryFilter;
+        })
+      : teams;
+    if (selectedTeamForMerge !== "__all__" && !mergeFilteredTeams.some((t) => t.id === selectedTeamForMerge)) {
+      selectedTeamForMerge = "__all__";
+    }
+    const mergeScopeTeam = selectedTeamForMerge !== "__all__" ? mergeFilteredTeams.find((t) => t.id === selectedTeamForMerge) : null;
+    if (mergeScopeTeam) {
+      mergePool = membersByTagLow.get(String(mergeScopeTeam.tag || mergeScopeTeam.name || "").toLowerCase()) || [];
+    } else if (mergeCategoryFilter) {
+      const allowedTags = new Set(mergeFilteredTeams.map((tm) => String(tm.tag || tm.name || "").toLowerCase()).filter(Boolean));
+      mergePool = allActiveAthletes.filter((a) => (a.profile?.tags || []).some((t) => allowedTags.has(String(t || "").toLowerCase())));
+    } else {
+      mergePool = allActiveAthletes;
+    }
+
+    const mergeOpts = { labSettings: state.labSettings };
+    const allIncDismissed = findTeamMergeSuggestions(mergePool, { ...mergeOpts, includeDismissed: true });
+    mergeSuggestions = allIncDismissed.filter((s) => !s.isDismissedPair && !s.isLockedPerson);
+    hiddenMergeSuggestions = allIncDismissed.filter((s) => s.isDismissedPair || s.isLockedPerson);
+    lockedAthletesInScope = mergePool.filter((a) => (state.labSettings?.doNotMergeIds || []).includes(String(a.id)));
+    totalMergeSuggestionsAll = mergeSuggestions.length;
+  }
 
   const rerenderSelf = () => renderTeamsFloorView({
     container,
@@ -296,8 +351,9 @@ export function renderTeamsFloorView({
 
   // Helper: render inline Import Drawer right underneath the chosen Team Row!
   const renderTeamInlineImportDrawer = (tm) => {
-    const teamMembers = allActiveAthletes.filter((a) => (a.profile?.tags || []).some((t) => t.toLowerCase() === tm.tag.toLowerCase()));
-    const otherCenterAthletes = allActiveAthletes.filter((a) => !teamMembers.some((m) => m.id === a.id));
+    const teamMembers = membersByTagLow.get(String(tm.tag || tm.name || "").toLowerCase()) || [];
+    const teamMemberIdSet = new Set(teamMembers.map((m) => m.id));
+    const otherCenterAthletes = allActiveAthletes.filter((a) => !teamMemberIdSet.has(a.id));
     const tmDisc = getDisciplineById(tm.disciplineId, state.labSettings);
     const stdMods = getEffectiveModulesForTeam(tm, state.labSettings);
 
@@ -318,10 +374,22 @@ export function renderTeamsFloorView({
         </div>
 
         ${teamImportMode === "results" ? `
-          <div class="acp-dropzone mb-12" id="tmEzeDropZone">
+          <div class="acp-dropzone mb-12" id="tmEzeDropZone" style="flex-wrap:wrap;gap:10px;">
             <div>
-              <strong style="font-size:13px;">${teamBatchFileName ? `📄 Indlæst fil: ${esc(teamBatchFileName)}` : "Slip EzeJump GroupExport (.csv), Swift Speedlight (.csv) eller Excel-resultatfil her"}</strong>
-              <div class="help-text">Kobler automatisk målinger til holdets spillere (eller opretter nye spillere på <strong>${esc(tm.name)}</strong>) og opretter testrunden for dig.</div>
+              <strong style="font-size:13px;">${teamBatchFileName ? `📄 Indlæst: ${esc(teamBatchFileName)}` : "Slip en bunke .acp / .acp2 kraftplatform-filer — eller EzeJump / Speedlight / Excel / CSV her"}</strong>
+              <div class="help-text">Kobler automatisk målinger til spillere på <strong>${esc(tm.name)}</strong> (eller opretter nye), samler flere forsøg pr. test og opretter testrunden for dig.</div>
+            </div>
+            <div class="btn-group">
+              <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                ⚖️ Upload .acp / .acp2
+                <input id="tmAcpBatchInput" type="file" accept=".acp,.acp2,.txt" multiple hidden />
+              </label>
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                📂 Vælg CSV / Excel
+                <input id="tmEzeFileInput" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" hidden />
+              </label>
+            </div>
+          </div>
             </div>
             <label class="btn btn-primary btn-sm" style="cursor:pointer;">
               📂 Vælg resultat-fil
@@ -568,7 +636,7 @@ export function renderTeamsFloorView({
           <span class="snav-ico">🏟️</span><span>Hold (${teams.length})</span>
         </button>
         <button type="button" class="sub-nav-btn ${activeSubTab === "merge" ? "active" : ""}" data-tfsub="merge">
-          <span class="snav-ico">🔀</span><span>Flet personer / Merge ${totalMergeSuggestionsAll ? `(${totalMergeSuggestionsAll})` : ""}</span>
+          <span class="snav-ico">🔀</span><span>Flet personer / Merge</span>
         </button>
         <button type="button" class="sub-nav-btn ${activeSubTab === "disciplines" ? "active" : ""}" data-tfsub="disciplines">
           <span class="snav-ico">🏅</span><span>Discipliner &amp; Standardpakker (${disciplines.length})</span>
@@ -673,9 +741,9 @@ export function renderTeamsFloorView({
       <div style="display:flex;flex-direction:column;gap:9px;" class="mt-8 mb-12">
         ${filteredTeams.map((tm) => {
           const disc = getDisciplineById(tm.disciplineId, state.labSettings);
-          const tmMembers = allActiveAthletes.filter((a) => (a.profile?.tags || []).some((t) => t.toLowerCase() === tm.tag.toLowerCase()));
+          const tmMembers = membersByTagLow.get(String(tm.tag || tm.name || "").toLowerCase()) || [];
           const count = tmMembers.length;
-          const tmDups = count >= 2 ? findTeamMergeSuggestions(tmMembers, { labSettings: state.labSettings }).length : 0;
+          const tmDups = 0;
           const hasOverride = Array.isArray(tm.customModules) && tm.customModules.length > 0;
           const mods = getEffectiveModulesForTeam(tm, state.labSettings);
           const isEditing = editingTeamId === tm.id;
@@ -807,7 +875,7 @@ export function renderTeamsFloorView({
                       return `<span class="badge" style="background:${sx.bg};color:${sx.color};border:1px solid ${sx.border};font-weight:800;" title="Køn tilknyttet holdet (klik ✎ for at ændre)">${sx.short}</span>`;
                     })()}
                     ${(() => {
-                      const effDt = getEffectiveTeamStartDate(tm, state);
+                      const effDt = startDateByTeamId.get(tm.id) || "";
                       const lbl = effDt ? formatIsoDateShortDa(effDt) : "Sæt startdato";
                       return `<button type="button" class="badge start-edit-team-btn" data-tmid="${esc(tm.id)}" style="background:#f8fafc;color:#475569;border:1px solid #cbd5e1;cursor:pointer;font-weight:700;" title="Holdets start-/oprettelsesdato (${esc(effDt || "ikke sat")}) — klik for at redigere">📅 ${esc(lbl)}</button>`;
                     })()}
@@ -815,6 +883,11 @@ export function renderTeamsFloorView({
                     <button type="button" class="badge badge-tag-pill open-team-roster-btn" data-tmtag="${esc(tm.tag)}" style="font-size:11.5px;padding:3px 10px;" title="Se deltagerne på holdet">
                       👥 ${count} deltager${count === 1 ? "" : "e"} →
                     </button>
+                    ${Array.isArray(tm.plannedRounds) && tm.plannedRounds.length ? `
+                      <button type="button" class="badge goto-team-tests-btn" data-tmid="${esc(tm.id)}" style="background:#eff6ff;color:#0369a1;border:1px solid #bae6fd;font-weight:800;cursor:pointer;" title="Klik for at åbne holdets testrunder">
+                        📋 ${tm.plannedRounds.length} testrunde${tm.plannedRounds.length === 1 ? "" : "r"}
+                      </button>
+                    ` : ""}
                     ${tmDups ? `<button type="button" class="btn btn-xs goto-team-merge-btn" data-tmid="${esc(tm.id)}" style="background:#faf5ff;border:1px solid #d8b4fe;color:#6b21a8;font-weight:800;padding:1px 8px;">🔀 ${tmDups} dublet-forslag</button>` : ""}
                   </div>
 
@@ -1325,7 +1398,7 @@ export function renderTeamsFloorView({
         editingTeamDiscDraft = tm.disciplineId;
         editingTeamCategoryDraft = getEffectiveTeamCategory(tm);
         editingTeamSexDraft = getEffectiveTeamSex(tm);
-        editingTeamDateDraft = getEffectiveTeamStartDate(tm, state) || new Date().toISOString().slice(0, 10);
+        editingTeamDateDraft = fastTeamStartDate(tm) || new Date().toISOString().slice(0, 10);
         editingTeamUseOverride = Array.isArray(tm.customModules) && tm.customModules.length > 0;
         editingTeamDraftMods = [...getEffectiveModulesForTeam(tm, state.labSettings)];
         confirmingDeleteTeamId = null;
@@ -1501,19 +1574,29 @@ export function renderTeamsFloorView({
       });
 
       if (teamImportMode === "results" && impTeam) {
-        const handleResFile = async (file) => {
-          if (!file) return;
+        const handleResFiles = async (fileList, { forceAcp = false } = {}) => {
+          const files = Array.from(fileList || []);
+          if (!files.length) return;
           try {
-            let matrix = [];
-            if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
-              const buf = await file.arrayBuffer();
-              const wb = window.XLSX.read(buf, { type: "array" });
-              matrix = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false });
+            if (forceAcp || isAcpFileList(files)) {
+              const prevAcp = teamBatchParsed?.isAcpBatchFormat ? teamBatchParsed : null;
+              teamBatchParsed = await parseTeamAcpBatchFiles(files, { state, team: impTeam, existingParsed: prevAcp });
+              teamBatchFileName = teamBatchParsed.fileCount === 1
+                ? (teamBatchParsed._allRawRecords?.[0]?.fileName || files[0].name)
+                : `${teamBatchParsed.fileCount} .acp-filer`;
             } else {
-              matrix = parseDelimitedCsvMatrix(await file.text());
+              const file = files[0];
+              let matrix = [];
+              if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
+                const buf = await file.arrayBuffer();
+                const wb = window.XLSX.read(buf, { type: "array" });
+                matrix = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false });
+              } else {
+                matrix = parseDelimitedCsvMatrix(await file.text());
+              }
+              teamBatchParsed = parseTeamResultMatrix(matrix, { state, team: impTeam });
+              teamBatchFileName = file.name;
             }
-            teamBatchParsed = parseTeamResultMatrix(matrix, { state, team: impTeam });
-            teamBatchFileName = file.name;
             teamBatchRoundDate = teamBatchParsed.detectedIsoDate || new Date().toISOString().slice(0, 10);
             teamBatchRoundLabel = isoDateToShortDanishRoundLabel(teamBatchRoundDate);
             teamBatchEquipName = teamBatchParsed.equipmentSuggestion || "";
@@ -1526,13 +1609,15 @@ export function renderTeamsFloorView({
           }
         };
 
+        const tmAcpInp = container.querySelector("#tmAcpBatchInput");
+        if (tmAcpInp) tmAcpInp.onchange = async (e) => { await handleResFiles(e.target.files, { forceAcp: true }); e.target.value = ""; };
         const fInp = container.querySelector("#tmEzeFileInput");
-        if (fInp) fInp.onchange = (e) => handleResFile(e.target.files?.[0]);
+        if (fInp) fInp.onchange = async (e) => { await handleResFiles(e.target.files, { forceAcp: false }); e.target.value = ""; };
         const dz = container.querySelector("#tmEzeDropZone");
         if (dz) {
           dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("is-dragover"); };
           dz.ondragleave = () => dz.classList.remove("is-dragover");
-          dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleResFile(e.dataTransfer?.files?.[0]); };
+          dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleResFiles(e.dataTransfer?.files); };
         }
 
         if (teamBatchParsed) {
@@ -1697,6 +1782,7 @@ export function renderTeamsFloorView({
                 existing.profile.tags = Array.from(tags);
                 existing.profile.groupTag = existing.profile.tags.join(", ");
                 existing.profile.disciplineId = impTeam.disciplineId;
+                syncPlannedRoundsToAthlete(existing, impTeam, state.labSettings);
                 existing.updatedAt = Date.now();
                 createdAthletes.push(existing);
               } else {
@@ -1720,6 +1806,7 @@ export function renderTeamsFloorView({
                   },
                   tests: []
                 };
+                syncPlannedRoundsToAthlete(newAth, impTeam, state.labSettings);
                 state.athletes.push(newAth);
                 createdAthletes.push(newAth);
               }

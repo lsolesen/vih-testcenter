@@ -1,8 +1,8 @@
 // js/views/analysis-view.js — Interaktiv Kraftplatform-analyse med visuelle streger (IMTP RFD 0-100/0-250ms, CMJ 4 faser, Drop Jump kontakt & svæv)
-import { getModuleById, recomputeTestSessionMetrics } from "../storage.js?v=35";
-import { analyzeForceTrial } from "../acp-parser.js?v=35";
-import { renderForceCurveSvg } from "../charts-svg.js?v=35";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=35";
+import { getModuleById, recomputeTestSessionMetrics } from "../storage.js?v=43";
+import { analyzeForceTrial } from "../acp-parser.js?v=43";
+import { renderForceCurveSvg } from "../charts-svg.js?v=43";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=43";
 
 let uiSelectedModId = null;
 let uiSelectedTrialId = null;

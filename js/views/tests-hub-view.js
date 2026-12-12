@@ -11,6 +11,8 @@ import {
   getEffectiveTeamSex,
   getEffectiveTeamCategory,
   formatTeamCategoryBadge,
+  upsertPlannedRoundOnTeam,
+  removePlannedRoundFromTeam,
   recomputeTestSessionMetrics,
   JUMP_REACH_OPTIONS,
   makeJumpReachVariantKey,
@@ -19,12 +21,12 @@ import {
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle,
   uid
-} from "../storage.js?v=35";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=35";
-import { attachDragSort } from "../dnd-sortable.js?v=35";
-import { openForcePlateLiveArena } from "../forceplate-live.js?v=35";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=35";
-import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=35";
+} from "../storage.js?v=43";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
+import { attachDragSort } from "../dnd-sortable.js?v=43";
+import { openForcePlateLiveArena } from "../forceplate-live.js?v=43";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=43";
+import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=43";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -33,7 +35,7 @@ import {
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
   findTeamMergeSuggestions
-} from "../ezejump-importer.js?v=35";
+} from "../ezejump-importer.js?v=43";
 
 let filterTeamCat = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let filterDiscId = "";
@@ -141,6 +143,7 @@ export function renderTestsHubView({
   onSelectAthleteTest,
   onOpenRoundIpadQr,
   onJumpToTeamMerge,
+  onJumpToTeamRosterImport,
   onOpenTrashModal,
   onMutate,
   onClosePage
@@ -181,11 +184,54 @@ export function renderTestsHubView({
     filterTeamId = "";
   }
 
-  // Helper to get members & discovered rounds for ANY team
+  // O(N) single-pass index of visible athletes per team tag
+  const membersByTagLow = new Map();
+  for (const a of visibleAthletes) {
+    for (const rawT of (a.profile?.tags || [])) {
+      const tl = String(rawT || "").toLowerCase();
+      if (!tl) continue;
+      let arr = membersByTagLow.get(tl);
+      if (!arr) { arr = []; membersByTagLow.set(tl, arr); }
+      arr.push(a);
+    }
+  }
+
+  // Helper to get members & discovered rounds (including team.plannedRounds on empty teams!) for ANY team in O(team_size)
   const buildRoundsForTeam = (tm) => {
     const tg = String(tm?.tag || tm?.name || "").toLowerCase();
-    const members = visibleAthletes.filter((a) => (a.profile?.tags || []).some((t) => String(t || "").toLowerCase() === tg));
+    const members = (tg && membersByTagLow.get(tg)) || [];
     const rMap = new Map();
+
+    // 1. Seed with plannedRounds stored directly on the team (so empty teams can prepare rounds in advance!)
+    for (const pr of (tm?.plannedRounds || [])) {
+      const lbl = String(pr.roundLabel || pr.name || "Test #1").trim();
+      if (!lbl) continue;
+      const key = lbl.toLowerCase();
+      if (!rMap.has(key)) {
+        const hasIpadArr = Array.isArray(pr.ipadModules);
+        rMap.set(key, {
+          key,
+          teamId: tm.id,
+          team: tm,
+          teamMembersCount: members.length,
+          roundLabel: lbl,
+          name: pr.name || lbl,
+          date: pr.date || "",
+          tester: pr.tester || "",
+          modulesSet: new Set(Array.isArray(pr.activeModules) ? pr.activeModules : []),
+          ipadModulesSet: new Set(hasIpadArr ? pr.ipadModules : []),
+          hasExplicitIpadCfg: hasIpadArr,
+          allowedJrVariants: Array.isArray(pr.allowedJrVariants) ? [...pr.allowedJrVariants] : null,
+          isPlannedOnTeam: true,
+          athletesWithRound: 0,
+          testedCount: 0,
+          bioDoneCount: 0,
+          participantNames: []
+        });
+      }
+    }
+
+    // 2. Merge / overlay test sessions from team members
     for (const ath of members) {
       for (const t of ath.tests || []) {
         const lbl = (t.roundLabel || t.name || "Testrunde").trim();
@@ -307,7 +353,7 @@ export function renderTestsHubView({
   const teamMembers = activeTeamInfo.members;
   const allRoundsForTeam = activeTeamInfo.rounds;
   const roundsList = allRoundsForTeam;
-  const mergeSuggestions = isTestOpened ? findTeamMergeSuggestions(teamMembers, { labSettings: state.labSettings }) : [];
+  const mergeSuggestions = [];
 
   const visibleTeamMembers = (isTestOpened && qLow && teamMembers.some((a) => (a.profile?.name || "").toLowerCase().includes(qLow)))
     ? teamMembers.filter((a) => (a.profile?.name || "").toLowerCase().includes(qLow))
@@ -323,9 +369,11 @@ export function renderTestsHubView({
     }
     if (foundAllowed.size > 0) {
       roundAllowedJrVariants = Array.from(foundAllowed);
+    } else if (Array.isArray(activeRound.allowedJrVariants) && activeRound.allowedJrVariants.length) {
+      roundAllowedJrVariants = [...activeRound.allowedJrVariants];
     }
   }
-  const trashTotalCount = (state.trash?.athletes?.length || 0) + (state.trash?.tests?.length || 0);
+  const trashTotalCount = (state.trash?.athletes?.length || 0) + (state.trash?.tests?.length || 0) + (state.trash?.rounds?.length || 0);
   const roundModIds = activeRound ? Array.from(activeRound.modulesSet) : [...stdMods];
   const roundIpadModIds = activeRound
     ? (activeRound.hasExplicitIpadCfg
@@ -389,7 +437,8 @@ export function renderTestsHubView({
   const useMultiTrialFloorCols = Boolean(activeMod?.multiTrialScalar && editFields.length === 1 && !activeMod?.isYoyoCard);
 
   // Build list of other non-team athletes for fallback matching dropdown
-  const otherCenterAthletes = (state.athletes || []).filter((a) => !a.profile?.archived && !teamMembers.some((tm) => tm.id === a.id));
+  const teamMemberIdSet = new Set(teamMembers.map((tm) => tm.id));
+  const otherCenterAthletes = showBatchImportDrawer ? (state.athletes || []).filter((a) => !a.profile?.archived && !teamMemberIdSet.has(a.id)) : [];
 
   container.innerHTML = `
     <!-- Sticky Top Filter Bar: Two-Stage Tests Overview vs Opened Test Round -->
@@ -571,21 +620,37 @@ export function renderTestsHubView({
               ` : `<span class="badge badge-tag-pill">🏟️ ${esc(activeTeam?.name || "")}</span>`}
             </div>
             <div class="help-text">
-              Kobler automatisk målinger via <strong>EzeJump AthleteId</strong> (huskes permanent ved næste retest!), gemte aliasser og smart fornavn/efternavn-genkendelse — og filtrerer fejl-triggers under 5 cm fra.
+              Upload <strong>mange .acp / .acp2-filer på én gang</strong> (IMTP, CMJ, SJ, Abalakov, Drop Jump — opretter automatisk nye personer og samler flere forsøg pr. test) eller vælg en <strong>EzeJump / Speedlight / CSV / Excel</strong>-fil.
             </div>
           </div>
           <button type="button" id="ezeCloseDrawerBtn" class="btn btn-ghost btn-sm">✕ Luk</button>
         </div>
 
-        <div class="acp-dropzone mb-12" id="ezeDropZone">
+        <div class="acp-dropzone mb-12" id="ezeDropZone" style="flex-wrap:wrap;gap:10px;">
           <div>
-            <strong style="font-size:13px;">${batchImportFileName ? `📄 Indlæst fil: ${esc(batchImportFileName)}` : "Slip din EzeJump GroupExport (.csv) eller Timing Gate Excel/CSV-fil her"}</strong>
-            <div class="help-text">Understøtter både flere tests i samme fil (f.eks. <em>CMJ u/arme</em> + <em>CMJ m/arme</em>) og individuelle hop-forsøg pr. spiller.</div>
+            <strong style="font-size:13px;">
+              ${batchImportParsed?.isAcpBatchFormat
+                ? `⚖️ ${batchImportParsed.fileCount} .acp-fil${batchImportParsed.fileCount === 1 ? "" : "er"} indlæst (${batchImportParsed.athletes.length} personer${batchImportParsed.acp2MatchedCount ? ` · ${batchImportParsed.acp2MatchedCount} m. .acp2` : ""}) — slip flere for at lægge oveni`
+                : batchImportFileName
+                ? `📄 Indlæst fil: ${esc(batchImportFileName)}`
+                : "Slip en mappe/bunke .acp & .acp2 kraftplatform-filer — eller EzeJump / Speedlight / Excel / CSV her"}
+            </strong>
+            <div class="help-text">
+              ${batchImportParsed?.parseErrors?.length
+                ? `<span style="color:#b45309;font-weight:700;">⚠️ ${batchImportParsed.parseErrors.length} fil(er) sprunget over: ${esc(batchImportParsed.parseErrors.slice(0, 2).join(" · "))}</span>`
+                : "Læser automatisk udøvernavn, testtype, dato og kropsvægt fra .acp-filerne, opretter manglende personer på holdet og samler flere forsøg pr. test."}
+            </div>
           </div>
-          <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-            📂 Vælg CSV / Excel-fil
-            <input id="ezeFileInput" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" hidden />
-          </label>
+          <div class="btn-group">
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+              ${batchImportParsed?.isAcpBatchFormat ? "+ Tilføj flere .acp-filer" : "⚖️ Upload .acp / .acp2 filer"}
+              <input id="ezeAcpBatchInput" type="file" accept=".acp,.acp2,.txt" multiple hidden />
+            </label>
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+              📂 Vælg CSV / Excel-fil
+              <input id="ezeFileInput" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" hidden />
+            </label>
+          </div>
         </div>
 
         ${batchImportParsed ? (() => {
@@ -775,8 +840,12 @@ export function renderTestsHubView({
                             if (!trials.length || act.targetModuleId === "__ignore__") return `<td><span class="help-text">–</span></td>`;
                             const targetMod = getModuleById(act.targetModuleId, state.labSettings);
                             const lowerIsBetter = targetMod?.category === "sprint" || /sprint|agility|\d+\s*m/i.test(act.activityTitle);
+                            const isForcePeak = targetMod?.id === "imtp" || trials.some((t) => typeof t.forcePeakN === "number" && t.forcePeakN > 0);
+                            const unitSuffix = isForcePeak ? " N" : (lowerIsBetter ? "s" : " cm");
+                            const dec = isForcePeak ? 0 : (lowerIsBetter ? 2 : 1);
 
                             const getPrimaryNum = (tr) => {
+                              if (isForcePeak && typeof tr.forcePeakN === "number") return tr.forcePeakN;
                               if (typeof tr.jumpHeight === "number") return tr.jumpHeight;
                               if (typeof tr.totalTimeSec === "number") return tr.totalTimeSec;
                               if (tr.namedSplits) return tr.namedSplits.sprint_30m ?? tr.namedSplits.sprint_20m ?? tr.namedSplits.sprint_10m ?? tr.namedSplits.sprint_5m;
@@ -793,8 +862,7 @@ export function renderTestsHubView({
                                 <div style="display:flex;gap:4px;flex-wrap:wrap;">
                                   ${trials.map((tr) => {
                                     const val = getPrimaryNum(tr);
-                                    const dec = lowerIsBetter ? 2 : 1;
-                                    const fmt = typeof val === "number" ? val.toFixed(dec).replace(".", ",") : "–";
+                                    const fmt = typeof val === "number" ? (dec === 0 ? String(Math.round(val)) : val.toFixed(dec).replace(".", ",")) : (tr.fileName ? tr.fileName.replace(/\.acp$/i, "").slice(-14) : "–");
                                     const isBest = !tr.excluded && bestVal !== null && typeof val === "number" && Math.abs(val - bestVal) < 1e-6;
                                     const cls = tr.excluded
                                       ? "is-excluded"
@@ -822,7 +890,7 @@ export function renderTestsHubView({
 
                                     return `
                                       <button type="button" class="eze-trial-pill ${cls}" data-togtrial="${esc(tr.trialId)}" data-ridx="${rIdx}" data-act="${esc(act.activityTitle)}" title="${esc(titleTip)}">
-                                        ${fmt}${lowerIsBetter ? "s" : ""}${esc(splitSub)}${isBest ? " ★" : ""}${!tr.excluded && tr.flagReason === "outlier" ? " ⚠️" : ""}
+                                        ${fmt}${typeof val === "number" ? esc(unitSuffix) : ""}${esc(splitSub)}${tr.timeShort ? ` <small style="opacity:0.65;">${esc(tr.timeShort)}</small>` : ""}${isBest ? " ★" : ""}${!tr.excluded && tr.flagReason === "outlier" ? " ⚠️" : ""}
                                       </button>
                                     `;
                                   }).join("")}
@@ -901,7 +969,7 @@ export function renderTestsHubView({
           </div>
 
           <div class="flex-end">
-            <button type="button" id="nrConfirmCreateBtn" class="btn btn-primary">✓ Opret testrunde på ${teamMembers.length} personer →</button>
+            <button type="button" id="nrConfirmCreateBtn" class="btn btn-primary">${teamMembers.length > 0 ? `✓ Opret testrunde på ${teamMembers.length} personer →` : `✓ Opret testrunde på ${esc(activeTeam?.name || "holdet")} (klar til deltagere) →`}</button>
           </div>
         </div>
       </div>
@@ -948,9 +1016,9 @@ export function renderTestsHubView({
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span
                   class="test-completion-pill ${allTested ? "is-complete" : testedCnt > 0 ? "is-partial" : "is-empty"}"
-                  title="${testedCnt} ud af ${totalOnTeam} på holdet har registreret data i denne test (${pct}%)"
+                  title="${totalOnTeam === 0 ? "Testrunden er planlagt på holdet — tilføj deltagere når du er klar" : `${testedCnt} ud af ${totalOnTeam} på holdet har registreret data i denne test (${pct}%)`}"
                 >
-                  👥 <strong>${testedCnt} / ${totalOnTeam}</strong> testet
+                  ${totalOnTeam === 0 ? `📅 <strong>Planlagt</strong> (0 på holdet)` : `👥 <strong>${testedCnt} / ${totalOnTeam}</strong> testet`}
                 </span>
                 <button type="button" class="btn btn-primary btn-sm open-test-round-btn" data-teamid="${esc(tm.id)}" data-roundkey="${esc(r.key)}">
                   Åbn test &amp; deltagere →
@@ -1176,9 +1244,15 @@ export function renderTestsHubView({
                   Åbn det forenklede Kraftplatform-vindue: Vælg løfter → klik <strong>📂 Åbn .acp-fil</strong> → se kraftkurve + stort scoreboard på både PC og Resultat-iPad (med rækkefølge på de næste løftere!).
                 </div>
               </div>
-              <button type="button" id="thOpenFpLiveArenaBtn" class="btn btn-primary" style="background:#0284c7;font-weight:800;white-space:nowrap;">
-                ⚖️ Åbn Kraftplatform Live-vindue &amp; Resultat-iPad →
-              </button>
+              <div class="btn-group">
+                <label class="btn btn-primary" style="background:#16a34a;font-weight:800;white-space:nowrap;cursor:pointer;">
+                  📂 Masse-upload .acp-filer
+                  <input id="thStationBatchAcpInput" type="file" accept=".acp,.acp2,.txt" multiple hidden />
+                </label>
+                <button type="button" id="thOpenFpLiveArenaBtn" class="btn btn-primary" style="background:#0284c7;font-weight:800;white-space:nowrap;">
+                  ⚖️ Live-vindue &amp; Resultat-iPad →
+                </button>
+              </div>
             </div>
           ` : ""}
 
@@ -1205,7 +1279,7 @@ export function renderTestsHubView({
                 </tr>
               </thead>
               <tbody>
-                ${visibleTeamMembers.map((ath) => {
+                ${visibleTeamMembers.length ? visibleTeamMembers.map((ath) => {
                   const matchT = (ath.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
                   const lastKnownW = matchT?.weightKg ?? ath.tests?.[ath.tests.length - 1]?.weightKg ?? "";
                   const lastKnownH = matchT?.heightCm ?? ath.tests?.[ath.tests.length - 1]?.heightCm ?? "";
@@ -1271,7 +1345,22 @@ export function renderTestsHubView({
                       </td>
                     </tr>
                   `;
-                }).join("")}
+                }).join("") : `
+                  <tr>
+                    <td colspan="12" style="padding:18px 16px;background:#f8fafc;">
+                      <div class="flex-between" style="gap:12px;flex-wrap:wrap;">
+                        <div>
+                          <strong style="color:#0f1d2d;font-size:13.5px;">📅 Testrunden "${esc(activeRound.roundLabel)}" er klar på "${esc(activeTeam?.name || "holdet")}"!</strong>
+                          <div class="help-text" style="margin-top:3px;">Der er endnu ingen personer på holdet. Når du tilføjer eller importerer personer til <strong>${esc(activeTeam?.name || "holdet")}</strong>, får de automatisk tildelt denne testrunde med dine valgte tests og dato.</div>
+                        </div>
+                        <div class="btn-group">
+                          <button type="button" id="thEmptyRosterGotoAddBtn" class="btn btn-primary btn-sm">👥+ Tilføj / importér personer til holdet →</button>
+                          <button type="button" id="thEmptyRosterOpenResImpBtn" class="btn btn-secondary btn-sm">📥 Importér resultatfil direkte</button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                `}
               </tbody>
             </table>
           </div>
@@ -1281,7 +1370,7 @@ export function renderTestsHubView({
   `;
 
   // ==================== WIRING ====================
-  const rerenderSelf = () => renderTestsHubView({ container, state, onSelectAthleteTest, onOpenRoundIpadQr, onJumpToTeamMerge, onOpenTrashModal, onMutate, onClosePage });
+  const rerenderSelf = () => renderTestsHubView({ container, state, onSelectAthleteTest, onOpenRoundIpadQr, onJumpToTeamMerge, onJumpToTeamRosterImport, onOpenTrashModal, onMutate, onClosePage });
 
   container.querySelector("#thCloseBtn").onclick = () => onClosePage && onClosePage();
 
@@ -1478,9 +1567,21 @@ export function renderTestsHubView({
       const target = pendingDeleteRoundTarget;
       pendingDeleteRoundTarget = null;
       if (!target?.roundKey || !target?.teamId) return;
+      const delTeam = allTeams.find((t) => t.id === target.teamId);
       const delInfo = roundsByTeamId.get(target.teamId);
       const delMembers = delInfo?.members || [];
       const delObj = delInfo?.rounds?.find((r) => r.key === target.roundKey);
+      const removedPlanned = removePlannedRoundFromTeam(delTeam, target.roundKey);
+      if (removedPlanned && delTeam) {
+        state.trash.rounds = Array.isArray(state.trash.rounds) ? state.trash.rounds : [];
+        state.trash.rounds.unshift({
+          trashId: uid("tr_rnd"),
+          deletedAt: Date.now(),
+          teamId: delTeam.id,
+          teamName: delTeam.name,
+          plannedRound: removedPlanned
+        });
+      }
       const touched = [];
       for (const ath of delMembers) {
         const keepTests = [];
@@ -1517,7 +1618,9 @@ export function renderTestsHubView({
         }
       }
       showEditRoundDrawer = false;
-      batchImportBannerMsg = `🗑️ Testrunden "${delObj?.roundLabel || target.roundKey}" blev flyttet til Papirkurven (${touched.length} udøvere). Du kan altid gendanne den via 🗑️ Papirkurv øverst.`;
+      batchImportBannerMsg = touched.length
+        ? `🗑️ Testrunden "${delObj?.roundLabel || target.roundKey}" blev flyttet til Papirkurven (${touched.length} udøvere). Du kan altid gendanne den via 🗑️ Papirkurv øverst.`
+        : `🗑️ Den planlagte testrunde "${delObj?.roundLabel || removedPlanned?.roundLabel || target.roundKey}" på "${delTeam?.name || "holdet"}" blev flyttet til Papirkurven.`;
       onMutate({ athletes: touched, syncMeta: true, rerender: true });
     };
   }
@@ -1553,28 +1656,38 @@ export function renderTestsHubView({
       rerenderSelf();
     };
 
-    const handleBatchFile = async (file) => {
-      if (!file) return;
+    const handleBatchFiles = async (fileList, { forceAcp = false } = {}) => {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
       try {
-        let matrix = [];
-        if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
-          const buf = await file.arrayBuffer();
-          const wb = window.XLSX.read(buf, { type: "array" });
-          const ws = wb.Sheets[wb.SheetNames[0]];
-          matrix = window.XLSX.utils.sheet_to_json(ws, { header: 1, raw: false });
+        if (forceAcp || isAcpFileList(files)) {
+          const prevAcp = batchImportParsed?.isAcpBatchFormat ? batchImportParsed : null;
+          batchImportParsed = await parseTeamAcpBatchFiles(files, { state, team: activeTeam, existingParsed: prevAcp });
+          batchImportFileName = batchImportParsed.fileCount === 1
+            ? (batchImportParsed._allRawRecords?.[0]?.fileName || files[0].name)
+            : `${batchImportParsed.fileCount} .acp-filer`;
         } else {
-          const rawTxt = await file.text();
-          matrix = parseDelimitedCsvMatrix(rawTxt);
+          const file = files[0];
+          let matrix = [];
+          if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
+            const buf = await file.arrayBuffer();
+            const wb = window.XLSX.read(buf, { type: "array" });
+            const ws = wb.Sheets[wb.SheetNames[0]];
+            matrix = window.XLSX.utils.sheet_to_json(ws, { header: 1, raw: false });
+          } else {
+            const rawTxt = await file.text();
+            matrix = parseDelimitedCsvMatrix(rawTxt);
+          }
+          batchImportParsed = parseTeamResultMatrix(matrix, { state, team: activeTeam });
+          batchImportFileName = file.name;
         }
-        batchImportParsed = parseTeamResultMatrix(matrix, { state, team: activeTeam });
-        batchImportFileName = file.name;
+
         batchImportRoundDate = batchImportParsed.detectedIsoDate || activeRound?.date || new Date().toISOString().slice(0, 10);
         batchImportRoundLabel = batchImportParsed.availableDates?.length > 1
           ? isoDateToShortDanishRoundLabel(batchImportRoundDate)
           : (activeRound?.roundLabel || isoDateToShortDanishRoundLabel(batchImportRoundDate));
         batchImportEquipName = batchImportParsed.equipmentSuggestion || "";
         const sqStr = String(batchImportParsed.detectedSquadName || "");
-        const tmStr = String(activeTeam?.name || "");
         batchImportNewSex = /dreng|herre|mænd|mand/i.test(sqStr)
           ? "Mand"
           : (/pige|dame|kvinde/i.test(sqStr) || getEffectiveTeamSex(activeTeam) === "Kvinde" ? "Kvinde" : "Mand");
@@ -1585,13 +1698,15 @@ export function renderTestsHubView({
       }
     };
 
+    const acpBInp = container.querySelector("#ezeAcpBatchInput");
+    if (acpBInp) acpBInp.onchange = async (e) => { await handleBatchFiles(e.target.files, { forceAcp: true }); e.target.value = ""; };
     const fInp = container.querySelector("#ezeFileInput");
-    if (fInp) fInp.onchange = (e) => handleBatchFile(e.target.files?.[0]);
+    if (fInp) fInp.onchange = async (e) => { await handleBatchFiles(e.target.files, { forceAcp: false }); e.target.value = ""; };
     const dz = container.querySelector("#ezeDropZone");
     if (dz) {
       dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("is-dragover"); };
       dz.ondragleave = () => dz.classList.remove("is-dragover");
-      dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleBatchFile(e.dataTransfer?.files?.[0]); };
+      dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleBatchFiles(e.dataTransfer?.files); };
     }
 
     if (batchImportParsed) {
@@ -1846,6 +1961,16 @@ export function renderTestsHubView({
       const pickedIpadMods = Array.from(container.querySelectorAll(".nr-ipad-chk:checked")).map((c) => c.value).filter((id) => pickedMods.includes(id));
 
       if (rTester) registerTesterInSettings(state.labSettings, rTester);
+      if (activeTeam) {
+        upsertPlannedRoundOnTeam(activeTeam, {
+          roundLabel: rLabel,
+          name: `Test — ${rLabel}`,
+          date: rDate,
+          tester: rTester,
+          activeModules: [...pickedMods],
+          ipadModules: [...pickedIpadMods]
+        });
+      }
       const touched = [];
       for (const ath of teamMembers) {
         ath.tests = ath.tests || [];
@@ -1882,7 +2007,7 @@ export function renderTestsHubView({
       selectedRoundKey = rLabel.toLowerCase();
       activeStationId = "__bio";
       showCreateRoundForm = false;
-      onMutate({ athletes: touched, rerender: true });
+      onMutate({ athletes: touched, syncMeta: true, rerender: true });
     };
   }
 
@@ -1921,6 +2046,17 @@ export function renderTestsHubView({
       const confirmDelR = container.querySelector("#erConfirmDelRoundBtn");
       if (confirmDelR) {
         confirmDelR.onclick = () => {
+          const removedPlanned = removePlannedRoundFromTeam(activeTeam, activeRound.key);
+          if (removedPlanned && activeTeam) {
+            state.trash.rounds = Array.isArray(state.trash.rounds) ? state.trash.rounds : [];
+            state.trash.rounds.unshift({
+              trashId: uid("tr_rnd"),
+              deletedAt: Date.now(),
+              teamId: activeTeam.id,
+              teamName: activeTeam.name,
+              plannedRound: removedPlanned
+            });
+          }
           const touched = [];
           for (const ath of teamMembers) {
             const idx = (ath.tests || []).findIndex((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
@@ -2007,6 +2143,17 @@ export function renderTestsHubView({
         const checkedMods = [...editRoundDraftMods];
         const checkedIpadMods = editRoundDraftIpad.filter((id) => checkedMods.includes(id));
 
+        if (activeTeam) {
+          upsertPlannedRoundOnTeam(activeTeam, {
+            roundLabel: nextLbl,
+            name: `Test — ${nextLbl}`,
+            date: nextDate,
+            tester: nextTester,
+            activeModules: [...checkedMods],
+            ipadModules: [...checkedIpadMods]
+          }, activeRound.key);
+        }
+
         const touched = [];
         for (const ath of teamMembers) {
           const t = (ath.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
@@ -2031,7 +2178,30 @@ export function renderTestsHubView({
         showEditRoundDrawer = false;
         editRoundDraftMods = null;
         editRoundDraftIpad = null;
-        onMutate({ athletes: touched, rerender: true });
+        onMutate({ athletes: touched, syncMeta: true, rerender: true });
+      };
+    }
+
+    const stBatchAcpInp = container.querySelector("#thStationBatchAcpInput");
+    if (stBatchAcpInp) {
+      stBatchAcpInp.onchange = async (e) => {
+        const files = Array.from(e.target.files || []);
+        e.target.value = "";
+        if (!files.length) return;
+        try {
+          showBatchImportDrawer = true;
+          batchImportParsed = await parseTeamAcpBatchFiles(files, { state, team: activeTeam });
+          batchImportFileName = batchImportParsed.fileCount === 1
+            ? (batchImportParsed._allRawRecords?.[0]?.fileName || files[0].name)
+            : `${batchImportParsed.fileCount} .acp-filer`;
+          batchImportRoundDate = batchImportParsed.detectedIsoDate || activeRound?.date || new Date().toISOString().slice(0, 10);
+          batchImportRoundLabel = activeRound?.roundLabel || isoDateToShortDanishRoundLabel(batchImportRoundDate);
+          batchImportEquipName = batchImportParsed.equipmentSuggestion || "AccuPower Kraftplatform";
+          batchImportNewSex = getEffectiveTeamSex(activeTeam) === "Kvinde" ? "Kvinde" : "Mand";
+        } catch (err) {
+          batchImportBannerMsg = `Kunne ikke læse .acp-filer: ${err.message}`;
+        }
+        rerenderSelf();
       };
     }
 
@@ -2058,6 +2228,15 @@ export function renderTestsHubView({
         if (nextSet.has(mid)) nextSet.delete(mid);
         else nextSet.add(mid);
         const nextArr = Array.from(nextSet);
+        if (activeTeam) {
+          upsertPlannedRoundOnTeam(activeTeam, {
+            roundLabel: activeRound.roundLabel,
+            date: activeRound.date,
+            tester: activeRound.tester,
+            activeModules: [...roundModIds],
+            ipadModules: [...nextArr]
+          }, activeRound.key);
+        }
         const touched = [];
         for (const ath of teamMembers) {
           const t = (ath.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
@@ -2068,7 +2247,7 @@ export function renderTestsHubView({
             touched.push(ath);
           }
         }
-        onMutate({ athletes: touched, rerender: true });
+        onMutate({ athletes: touched, syncMeta: true, rerender: true });
       };
     });
 
@@ -2096,6 +2275,16 @@ export function renderTestsHubView({
       confirmRemSt.onclick = () => {
         const rmId = pendingRemoveStationId;
         pendingRemoveStationId = null;
+        if (activeTeam) {
+          const nextMods = roundModIds.filter((x) => x !== rmId);
+          upsertPlannedRoundOnTeam(activeTeam, {
+            roundLabel: activeRound.roundLabel,
+            date: activeRound.date,
+            tester: activeRound.tester,
+            activeModules: nextMods,
+            ipadModules: roundIpadModIds.filter((x) => x !== rmId)
+          }, activeRound.key);
+        }
         const touched = [];
         for (const ath of teamMembers) {
           const t = (ath.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
@@ -2107,7 +2296,7 @@ export function renderTestsHubView({
           }
         }
         if (activeStationId === rmId) activeStationId = "__bio";
-        onMutate({ athletes: touched, rerender: true });
+        onMutate({ athletes: touched, syncMeta: true, rerender: true });
       };
     }
 
@@ -2116,6 +2305,19 @@ export function renderTestsHubView({
       addStationSel.onchange = () => {
         const mid = addStationSel.value;
         if (!mid) return;
+        if (activeTeam) {
+          const nextMods = roundModIds.includes(mid) ? [...roundModIds] : [...roundModIds, mid];
+          const nextIpad = isDefaultFloorIpadModule(mid, state.labSettings)
+            ? Array.from(new Set([...roundIpadModIds, mid]))
+            : [...roundIpadModIds];
+          upsertPlannedRoundOnTeam(activeTeam, {
+            roundLabel: activeRound.roundLabel,
+            date: activeRound.date,
+            tester: activeRound.tester,
+            activeModules: nextMods,
+            ipadModules: nextIpad
+          }, activeRound.key);
+        }
         const touched = [];
         for (const ath of teamMembers) {
           const t = (ath.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
@@ -2130,7 +2332,7 @@ export function renderTestsHubView({
           }
         }
         activeStationId = mid;
-        onMutate({ athletes: touched, rerender: true });
+        onMutate({ athletes: touched, syncMeta: true, rerender: true });
       };
     }
 
@@ -2152,6 +2354,15 @@ export function renderTestsHubView({
       chk.onchange = () => {
         const picked = Array.from(container.querySelectorAll(".th-jr-allow-chk:checked")).map((c) => c.value);
         roundAllowedJrVariants = picked.length ? picked : ["jr_both_two_standing"];
+        if (activeTeam) {
+          upsertPlannedRoundOnTeam(activeTeam, {
+            roundLabel: activeRound.roundLabel,
+            date: activeRound.date,
+            tester: activeRound.tester,
+            activeModules: [...roundModIds],
+            allowedJrVariants: [...roundAllowedJrVariants]
+          }, activeRound.key);
+        }
         const touched = [];
         for (const ath of teamMembers) {
           for (const t of ath.tests || []) {
@@ -2163,7 +2374,7 @@ export function renderTestsHubView({
             }
           }
         }
-        onMutate({ athletes: touched, rerender: true });
+        onMutate({ athletes: touched, syncMeta: true, rerender: true });
       };
     });
 
@@ -2322,6 +2533,22 @@ export function renderTestsHubView({
         onMutate({ athlete: ath, rerender: true });
       };
     });
+
+    const emptyGotoAddBtn = container.querySelector("#thEmptyRosterGotoAddBtn");
+    if (emptyGotoAddBtn && activeTeam) {
+      emptyGotoAddBtn.onclick = () => {
+        if (onJumpToTeamRosterImport) onJumpToTeamRosterImport(activeTeam.id);
+      };
+    }
+    const emptyOpenResBtn = container.querySelector("#thEmptyRosterOpenResImpBtn");
+    if (emptyOpenResBtn) {
+      emptyOpenResBtn.onclick = () => {
+        showBatchImportDrawer = true;
+        batchImportRoundLabel = activeRound.roundLabel || "Test #1";
+        batchImportRoundDate = activeRound.date || new Date().toISOString().slice(0, 10);
+        rerenderSelf();
+      };
+    }
 
     container.querySelectorAll(".jump-ath-data-btn").forEach((btn) => {
       btn.onclick = () => onSelectAthleteTest && onSelectAthleteTest(btn.dataset.athid, btn.dataset.tid || null, "data");

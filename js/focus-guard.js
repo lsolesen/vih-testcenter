@@ -105,7 +105,8 @@ export function captureCurrentFocusBeforeRender(container) {
     return; // Don't overwrite a pending button click!
   }
   const active = document.activeElement;
-  if (active && container.contains(active) && isFocusableField(active)) {
+  const aTag = active?.tagName;
+  if (active && (aTag === "INPUT" || aTag === "SELECT" || aTag === "TEXTAREA") && container.contains(active) && isFocusableField(active)) {
     let selStart = null, selEnd = null;
     try {
       if (typeof active.selectionStart === "number") {
@@ -158,6 +159,9 @@ export function installGlobalFocusGuard() {
     "pointerdown",
     (e) => {
       const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement) return;
+      const aTag = active.tagName;
+      if (aTag !== "INPUT" && aTag !== "SELECT" && aTag !== "TEXTAREA") return;
       const activeRoot = findManagedContainer(active);
       if (!activeRoot || !isFocusableField(active)) return;
 

@@ -1,4 +1,4 @@
-# Kraft & Test-Lab — Fysiologisk Testcenter (v35)
+# Kraft & Test-Lab — Fysiologisk Testcenter (v43)
 
 Build-fri Vanilla ES6 PWA bygget på samme tekniske arkitektur og UX som `vo2-laktat-test-lab-v139`, men skræddersyet til **hold- & disciplinpakker, retests over sæsonen, AccuPower kraftplatform-analyse (`.acp` / `.acp2`), iPad QR gulvtests og visuelle 1-sides A4 feedbackark**.
 

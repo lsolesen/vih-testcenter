@@ -1,7 +1,7 @@
 // js/ipad-helper.js — Multi-Station Testrunde iPad QR v4: Én QR til hele testrunden -> Vælg frit station på hver iPad (1. Vægt/Højde/Samtykke én gang for runden, 2. Springmåtte, 3. Sprint, 4. Yo-Yo osv.) uden konflikt!
-import { generateQrSvg } from "./qr-svg.js?v=35";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=35";
-import { renderResultBoardOnIpad } from "./forceplate-live.js?v=35";
+import { generateQrSvg } from "./qr-svg.js?v=43";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=43";
+import { renderResultBoardOnIpad } from "./forceplate-live.js?v=43";
 import {
   getModuleById,
   isDefaultFloorIpadModule,
@@ -10,7 +10,7 @@ import {
   COMMON_JUMP_REACH_PRESETS,
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle
-} from "./storage.js?v=35";
+} from "./storage.js?v=43";
 
 export const LIVE_COLLECTION = "force_live_captures";
 const IPAD_BACKUPS_KEY = "force_ipad_local_backups_v1";

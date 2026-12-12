@@ -1,51 +1,59 @@
-// sw.js — Sikker PWA Service Worker til Kraft & Test-Lab (v35)
-const APP_VERSION = "v35";
-const CACHE_NAME = "force-spring-test-lab-v35";
+// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v43)
+const APP_VERSION = "v43";
+const CACHE_NAME = "force-spring-test-lab-v43";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
   "./assets/pwa-icon.svg",
-  "./css/base.css?v=35",
-  "./css/layout.css?v=35",
-  "./css/components.css?v=35",
-  "./css/charts.css?v=35",
-  "./css/feedback-print.css?v=35",
-  "./js/app.js?v=35",
-  "./js/storage.js?v=35",
-  "./js/acp-parser.js?v=35",
-  "./js/charts-svg.js?v=35",
-  "./js/cloud-sync.js?v=35",
-  "./js/ipad-helper.js?v=35",
-  "./js/focus-guard.js?v=35",
-  "./js/qr-svg.js?v=35",
-  "./js/dnd-sortable.js?v=35",
-  "./js/ezejump-importer.js?v=35",
-  "./js/tester-combo.js?v=35",
-  "./js/forceplate-live.js?v=35",
-  "./js/views/data-view.js?v=35",
-  "./js/views/analysis-view.js?v=35",
-  "./js/views/profile-view.js?v=35",
-  "./js/views/overview-report-view.js?v=35",
-  "./js/views/teams-floor-view.js?v=35",
-  "./js/views/lab-analytics-view.js?v=35",
-  "./js/views/tests-hub-view.js?v=35",
-  "./js/views/users-view.js?v=35"
+  "./css/base.css?v=43",
+  "./css/layout.css?v=43",
+  "./css/components.css?v=43",
+  "./css/charts.css?v=43",
+  "./css/feedback-print.css?v=43",
+  "./js/app.js?v=43",
+  "./js/storage.js?v=43",
+  "./js/acp-parser.js?v=43",
+  "./js/charts-svg.js?v=43",
+  "./js/cloud-sync.js?v=43",
+  "./js/ipad-helper.js?v=43",
+  "./js/focus-guard.js?v=43",
+  "./js/qr-svg.js?v=43",
+  "./js/dnd-sortable.js?v=43",
+  "./js/ezejump-importer.js?v=43",
+  "./js/tester-combo.js?v=43",
+  "./js/forceplate-live.js?v=43",
+  "./js/views/data-view.js?v=43",
+  "./js/views/analysis-view.js?v=43",
+  "./js/views/profile-view.js?v=43",
+  "./js/views/overview-report-view.js?v=43",
+  "./js/views/teams-floor-view.js?v=43",
+  "./js/views/lab-analytics-view.js?v=43",
+  "./js/views/tests-hub-view.js?v=43",
+  "./js/views/users-view.js?v=43"
 ];
 
 self.addEventListener("install", (event) => {
+  // Activate immediately without blocking on 30 file downloads; warm cache in background
+  self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      Promise.all(
-        PRECACHE_ASSETS.map((url) =>
+    caches.open(CACHE_NAME).then((cache) => {
+      // Warm critical shell first, rest asynchronously
+      return Promise.all(
+        ["./", "./index.html"].map((url) =>
           fetch(new Request(url, { cache: "reload" }))
             .then((resp) => (resp.ok ? cache.put(url, resp) : null))
             .catch(() => {})
         )
-      )
-    ).catch(() => {})
+      ).then(() => {
+        PRECACHE_ASSETS.slice(2).forEach((url) => {
+          fetch(new Request(url, { cache: "reload" }))
+            .then((resp) => (resp.ok ? cache.put(url, resp) : null))
+            .catch(() => {});
+        });
+      });
+    }).catch(() => {})
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("message", (event) => {
@@ -78,14 +86,15 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin || !/^https?:$/.test(url.protocol)) return;
   if (req.cache === "only-if-cached" && req.mode !== "same-origin") return;
 
-  const isAppCode =
-    req.mode === "navigate" ||
-    url.pathname.endsWith(".js") ||
-    url.pathname.endsWith(".css") ||
-    url.pathname.endsWith(".html");
+  const isHtmlNav = req.mode === "navigate" || url.pathname.endsWith(".html") || url.pathname.endsWith("/");
+  const isAppAsset = url.pathname.endsWith(".js") || url.pathname.endsWith(".css");
+
+  const networkPromise = isHtmlNav
+    ? fetch(req.url, { cache: "no-cache", credentials: "same-origin" })
+    : (isAppAsset ? fetch(req.url, { cache: "no-cache", credentials: "same-origin" }) : fetch(req));
 
   event.respondWith(
-    fetch(isAppCode ? new Request(req, { cache: "no-cache" }) : req)
+    networkPromise
       .then((networkResp) => {
         if (networkResp && networkResp.ok && networkResp.type === "basic") {
           const copy = networkResp.clone();

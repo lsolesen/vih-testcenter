@@ -14,12 +14,12 @@ import {
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle,
   uid
-} from "../storage.js?v=35";
-import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=35";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=35";
-import { attachDragSort } from "../dnd-sortable.js?v=35";
-import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=35";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=35";
+} from "../storage.js?v=43";
+import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=43";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
+import { attachDragSort } from "../dnd-sortable.js?v=43";
+import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=43";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=43";
 
 let jrPickLegs = "both";
 let jrPickArms = "two";

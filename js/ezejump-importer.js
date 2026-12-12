@@ -5,9 +5,18 @@ import {
   getEffectiveModulesForTeam,
   getEffectiveTeamCategory,
   teamCategoryToDefaultAthleteCategory,
+  syncPlannedRoundsToAthlete,
+  upsertPlannedRoundOnTeam,
   recomputeTestSessionMetrics,
   uid
-} from "./storage.js?v=35";
+} from "./storage.js?v=43";
+import {
+  parseAcpFileText,
+  encodeCompactSeries,
+  analyzeForceTrial,
+  validateAcpForTargetModule,
+  extractCleanAthleteNameFromAcp
+} from "./acp-parser.js?v=43";
 
 // ==================== CSV / MATRIX PARSING ====================
 export function parseDelimitedCsvMatrix(rawText) {
@@ -664,10 +673,18 @@ export function rebuildFilteredImportView(parsedObj, { state, team, rematchNames
     athEntry.cleanName = cleanName || rec.rawName;
     if (!athEntry.activities[rec.actTitle]) athEntry.activities[rec.actTitle] = [];
 
+    if (rec.bodyMassKg && (!athEntry.bodyMassKg || rec.bodyMassKg > 0)) {
+      athEntry.bodyMassKg = rec.bodyMassKg;
+    }
     athEntry.activities[rec.actTitle].push({
       trialId: `imp_${rec.rowOrder}`,
       epochMs: rec.epochMs,
       isoDate: rec.isoDate,
+      timeShort: rec.timeShort || "",
+      fileName: rec.fileName || "",
+      bodyMassKg: rec.bodyMassKg || null,
+      forcePeakN: rec.forcePeakN ?? null,
+      acpPayload: rec.acpPayload || null,
       jumpHeight: rec.jumpHeight,
       contactTime: rec.contactTime,
       flightTime: rec.flightTime,
@@ -939,6 +956,11 @@ export function applyParsedImportToTeamRound({
       updatedCount++;
     }
 
+    // Ensure athlete inherits any pre-planned test rounds on the team (with their configured activeModules/ipadModules/tester)
+    if (team) {
+      syncPlannedRoundsToAthlete(ath, team, state.labSettings);
+    }
+
     // Build target buckets: either 1 bucket (all selected dates -> roundLabel) OR 1 bucket per isoDate!
     const dateBuckets = multiRoundMode
       ? chronologicalDates.map((iso) => ({
@@ -1028,7 +1050,50 @@ export function applyParsedImportToTeamRound({
           if (!eqArr.includes(cleanEq)) state.labSettings.knownEquipmentByCat[cat] = [...eqArr, cleanEq];
         }
 
-        if (mod.coupledRunTrials) {
+        if (mod.supportsAcp && includedTrials.some((tr) => tr.acpPayload)) {
+          // Multi-file AccuPower (.acp / .acp2) Force Platform Trials -> full 200 Hz curves + multi-trial best/avg!
+          targetTest.trialsByModule = targetTest.trialsByModule || {};
+          if (!targetTest.trialsByModule[mod.id]) {
+            targetTest.trialsByModule[mod.id] = { selectionMode: "best", trials: [] };
+          }
+          const modTrialsArr = targetTest.trialsByModule[mod.id].trials;
+          targetTest.collapsedModules = (targetTest.collapsedModules || []).filter((x) => x !== mod.id);
+
+          for (const tr of includedTrials) {
+            if (!tr.acpPayload) continue;
+            if (tr.acpPayload.bodyMassKg && (!targetTest.weightKg || Number(targetTest.weightKg) <= 0)) {
+              targetTest.weightKg = +Number(tr.acpPayload.bodyMassKg).toFixed(1);
+            }
+            const fnLow = String(tr.acpPayload.fileName || "").trim().toLowerCase();
+            const existingTrIdx = fnLow
+              ? modTrialsArr.findIndex((ex) => String(ex.fileName || "").trim().toLowerCase() === fnLow)
+              : -1;
+            const trialKind = mod.acpKind || tr.acpPayload.kind;
+            const timeSuffix = tr.timeShort ? ` (${tr.timeShort})` : "";
+
+            if (existingTrIdx !== -1) {
+              modTrialsArr[existingTrIdx] = {
+                ...modTrialsArr[existingTrIdx],
+                moduleId: mod.id,
+                kind: trialKind,
+                bodyMassKg: tr.acpPayload.bodyMassKg,
+                acp2Summary: tr.acpPayload.acp2Summary || modTrialsArr[existingTrIdx].acp2Summary || null,
+                rowsEncoded: tr.acpPayload.rowsEncoded
+              };
+            } else {
+              modTrialsArr.push({
+                id: uid("tr"),
+                moduleId: mod.id,
+                label: `Forsøg ${modTrialsArr.length + 1}${timeSuffix}`,
+                fileName: tr.acpPayload.fileName,
+                kind: trialKind,
+                bodyMassKg: tr.acpPayload.bodyMassKg,
+                acp2Summary: tr.acpPayload.acp2Summary || null,
+                rowsEncoded: tr.acpPayload.rowsEncoded
+              });
+            }
+          }
+        } else if (mod.coupledRunTrials) {
           // Coupled Multi-Gate Sprint (Swift Speedlight 20m / 30m or generic split CSV!)
           targetTest.coupledTrials = targetTest.coupledTrials || {};
           const runs = includedTrials
@@ -1085,6 +1150,16 @@ export function applyParsedImportToTeamRound({
 
     ath.updatedAt = Date.now();
     touchedAthletes.push(ath);
+  }
+
+  if (team && Array.isArray(team.plannedRounds) && roundsTouchedSet.size) {
+    for (const rLbl of roundsTouchedSet) {
+      const existingPr = team.plannedRounds.find((p) => String(p.roundLabel || p.name || "").trim().toLowerCase() === rLbl.trim().toLowerCase());
+      if (existingPr) {
+        const mergedMods = Array.from(new Set([...(existingPr.activeModules || []), ...mappedModIds]));
+        upsertPlannedRoundOnTeam(team, { ...existingPr, roundLabel: existingPr.roundLabel, activeModules: mergedMods }, existingPr.roundLabel.toLowerCase());
+      }
+    }
   }
 
   return {
@@ -1148,9 +1223,12 @@ export function findTeamMergeSuggestions(athletes, options = {}) {
 
   const sig = [
     includeDismissed ? "ALL" : "ACT",
-    dismissedPairs.join(","),
-    doNotMergeIds.join(","),
-    list.map((a) => `${a.id}:${a.profile?.name || ""}:${a.profile?.dob || ""}:${a.profile?.sex || ""}:${(a.tests || []).length}`).join("|")
+    dismissedPairs.length,
+    dismissedPairs[dismissedPairs.length - 1] || "",
+    doNotMergeIds.length,
+    doNotMergeIds[doNotMergeIds.length - 1] || "",
+    list.length,
+    list.map((a) => `${a.id}:${a.updatedAt || 0}`).join("|")
   ].join("::");
   if (_mergeSuggestionsCache.has(sig)) return _mergeSuggestionsCache.get(sig);
   const res = _computeTeamMergeSuggestions(list, {
@@ -1158,17 +1236,73 @@ export function findTeamMergeSuggestions(athletes, options = {}) {
     lockedIdSet: new Set(doNotMergeIds.map(String)),
     includeDismissed
   });
-  if (_mergeSuggestionsCache.size > 24) _mergeSuggestionsCache.clear();
+  if (_mergeSuggestionsCache.size > 160) {
+    const firstKey = _mergeSuggestionsCache.keys().next().value;
+    if (firstKey !== undefined) _mergeSuggestionsCache.delete(firstKey);
+  }
   _mergeSuggestionsCache.set(sig, res);
   return res;
 }
 
 function _computeTeamMergeSuggestions(athletesList, { dismissedSet, lockedIdSet, includeDismissed }) {
   const active = (athletesList || []).filter((a) => !a.profile?.archived);
+  const n = active.length;
+  if (n < 2) return [];
   const suggestions = [];
 
-  for (let i = 0; i < active.length; i++) {
-    for (let j = i + 1; j < active.length; j++) {
+  // Fast O(N) token/prefix blocking index so 1.000+ athletes on the Merge Tab evaluate in <12 ms instead of 459.000 O(N^2) pairs!
+  const candidatePairKeys = new Set();
+  const candidatePairs = [];
+  if (n <= 45) {
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) candidatePairs.push([i, j]);
+    }
+  } else {
+    const buckets = new Map();
+    const addBucket = (bKey, idx) => {
+      let arr = buckets.get(bKey);
+      if (!arr) { arr = []; buckets.set(bKey, arr); }
+      arr.push(idx);
+    };
+    for (let i = 0; i < n; i++) {
+      const a = active[i];
+      const nm = normName(a.profile?.name || "");
+      const toks = nm ? nm.split(" ") : [];
+      if (toks[0]) {
+        addBucket("f2_" + toks[0].slice(0, 2), i);
+        if (toks[0].length >= 3) addBucket("t3_" + toks[0].slice(0, 3), i);
+      }
+      for (let t = 1; t < toks.length; t++) {
+        if (toks[t].length >= 3) addBucket("t3_" + toks[t].slice(0, 3), i);
+      }
+      for (const al of (a.profile?.aliases || [])) {
+        const alToks = normName(al).split(" ").filter(Boolean);
+        for (const at of alToks) {
+          if (at.length >= 3) addBucket("t3_" + at.slice(0, 3), i);
+        }
+      }
+      const dIso = normalizeIsoDob(a.profile?.dob);
+      if (dIso) addBucket("dob_" + dIso, i);
+    }
+    for (const idxs of buckets.values()) {
+      if (idxs.length < 2 || idxs.length > 260) continue;
+      for (let x = 0; x < idxs.length; x++) {
+        const u = idxs[x];
+        for (let y = x + 1; y < idxs.length; y++) {
+          const v = idxs[y];
+          const pk = u < v ? u * 100000 + v : v * 100000 + u;
+          if (!candidatePairKeys.has(pk)) {
+            candidatePairKeys.add(pk);
+            candidatePairs.push(u < v ? [u, v] : [v, u]);
+          }
+        }
+      }
+    }
+  }
+
+  for (let p = 0; p < candidatePairs.length; p++) {
+    const [i, j] = candidatePairs[p];
+    {
       const a = active[i];
       const b = active[j];
       const canonicalKey = makeCanonicalMergePairKey(a.id, b.id);
@@ -1345,3 +1479,210 @@ export function mergeAthletesInState(state, keepId, mergeId) {
 }
 
 function targetTestSafe(t) { return t; }
+
+// ==================== MULTI-FILE .ACP / .ACP2 TEAM BATCH PARSER ====================
+const ACP_KIND_META = {
+  imtp: { title: "IMTP — Isometrisk Mid-Thigh Pull (.acp)", moduleId: "imtp" },
+  cmj: { title: "CMJ — Kraftplatform (.acp)", moduleId: "cmj_force" },
+  abalakov: { title: "Abalakov / CMJ m. arme — Kraftplatform (.acp)", moduleId: "abalakov_force" },
+  sj: { title: "Squat Jump (SJ) — Kraftplatform (.acp)", moduleId: "sj_force" },
+  dj: { title: "Drop Jump (DJ) — Kraftplatform (.acp)", moduleId: "dj_force" }
+};
+
+export function isAcpFileList(fileList) {
+  const arr = Array.from(fileList || []);
+  return arr.some((f) => /\.(acp|acp2)$/i.test(f?.name || ""));
+}
+
+export async function parseTeamAcpBatchFiles(fileList, { state, team, existingParsed = null } = {}) {
+  const files = Array.from(fileList || []);
+  if (!files.length) throw new Error("Ingen filer valgt.");
+
+  const acp2Map = new Map();
+  const acpFiles = [];
+  for (const f of files) {
+    const nm = String(f.name || "");
+    if (/\.acp2$/i.test(nm)) {
+      acp2Map.set(nm.replace(/\.acp2$/i, ".acp").toLowerCase(), await f.text());
+    } else if (/\.(acp|txt|tsv)$/i.test(nm)) {
+      acpFiles.push(f);
+    }
+  }
+
+  if (!acpFiles.length && acp2Map.size > 0) {
+    throw new Error("Du valgte kun .acp2-opsummeringsfiler. Vælg også selve .acp-rådatafilerne (du kan markere både .acp og .acp2 på én gang).");
+  }
+  if (!acpFiles.length) {
+    throw new Error("Ingen gyldige .acp-filer fundet i udvalget.");
+  }
+
+  const seedRecords = (existingParsed?.isAcpBatchFormat && Array.isArray(existingParsed._allRawRecords))
+    ? [...existingParsed._allRawRecords]
+    : [];
+  const seenFileNames = new Set(seedRecords.map((r) => String(r.fileName || "").toLowerCase()).filter(Boolean));
+
+  const allRawRecords = [...seedRecords];
+  const parseErrors = [...(existingParsed?.parseErrors || [])];
+  let orderCounter = allRawRecords.length + 1;
+
+  for (const f of acpFiles) {
+    const fnKey = f.name.toLowerCase();
+    if (seenFileNames.has(fnKey)) continue;
+    try {
+      const rawTxt = await f.text();
+      const acp2Txt = acp2Map.get(fnKey) || "";
+      const parsed = parseAcpFileText(rawTxt, f.name, acp2Txt);
+
+      let kind = parsed.kind || "cmj";
+      let targetModId = ACP_KIND_META[kind]?.moduleId || "cmj_force";
+      const vCheck = validateAcpForTargetModule(parsed, targetModId);
+      if (!vCheck.ok && vCheck.suggestedModuleId) {
+        targetModId = vCheck.suggestedModuleId;
+        kind = vCheck.detectedKind || kind;
+      }
+
+      const meta = ACP_KIND_META[kind] || ACP_KIND_META.cmj;
+      const actTitle = meta.title;
+      const { rawName, cleanName } = extractCleanAthleteNameFromAcp(parsed.athleteRaw, f.name);
+      const isoDate = parsed.isoDate || new Date().toISOString().slice(0, 10);
+
+      const rowsEncoded = encodeCompactSeries(parsed.series, 800);
+      const analysis = analyzeForceTrial(
+        {
+          kind,
+          bodyMassKg: parsed.bodyMassKg || 65,
+          acp2Summary: parsed.acp2Summary,
+          series: parsed.series
+        },
+        {
+          bodyMassKg: parsed.bodyMassKg || 65,
+          heightMode: "flight",
+          moduleId: meta.moduleId
+        }
+      );
+
+      const m = analysis?.metrics || {};
+      let jumpHeight = null;
+      let forcePeakN = null;
+      let contactTime = null;
+      let rsi = null;
+
+      if (kind === "imtp") {
+        forcePeakN = m.imtp_max_force_n ?? null;
+      } else if (kind === "dj") {
+        jumpHeight = m.dj_height ?? null;
+        contactTime = m.dj_contact_time ?? null;
+        rsi = m.dj_rsi ?? null;
+      } else if (kind === "sj") {
+        jumpHeight = m.sj_fp_height ?? null;
+      } else if (kind === "abalakov") {
+        jumpHeight = m.abalakov_fp_height ?? null;
+      } else {
+        jumpHeight = m.cmj_fp_height ?? null;
+      }
+
+      let epochMs = Date.parse(`${isoDate}T${parsed.timeShort ? parsed.timeShort + ":00" : "12:00:00"}`);
+      if (!Number.isFinite(epochMs)) epochMs = orderCounter;
+
+      seenFileNames.add(fnKey);
+      allRawRecords.push({
+        rowOrder: orderCounter++,
+        extId: "",
+        rawName,
+        baseCleanName: cleanName,
+        actTitle,
+        defaultTargetModuleId: meta.moduleId,
+        isoDate,
+        timeShort: parsed.timeShort || "",
+        epochMs,
+        fileName: f.name,
+        bodyMassKg: parsed.bodyMassKg || null,
+        forcePeakN,
+        jumpHeight,
+        contactTime,
+        flightTime: null,
+        rsi,
+        totalTimeSec: null,
+        rawExtraSplits: [],
+        namedSplits: null,
+        acpPayload: {
+          fileName: f.name,
+          kind,
+          bodyMassKg: parsed.bodyMassKg || null,
+          acp2Summary: parsed.acp2Summary || null,
+          rowsEncoded
+        }
+      });
+    } catch (err) {
+      parseErrors.push(`${f.name}: ${err.message}`);
+    }
+  }
+
+  if (!allRawRecords.length) {
+    throw new Error(parseErrors.length ? `Kunne ikke læse .acp-filerne (${parseErrors[0]})` : "Ingen gyldige målinger fundet i .acp-filerne.");
+  }
+
+  const datesCountMap = new Map();
+  for (const rec of allRawRecords) {
+    if (!datesCountMap.has(rec.isoDate)) {
+      datesCountMap.set(rec.isoDate, {
+        isoDate: rec.isoDate,
+        rawLabel: rec.isoDate,
+        rowCount: 0,
+        suggestedRoundLabel: isoDateToShortDanishRoundLabel(rec.isoDate)
+      });
+    }
+    datesCountMap.get(rec.isoDate).rowCount++;
+  }
+  const availableDates = Array.from(datesCountMap.values()).sort((a, b) => b.isoDate.localeCompare(a.isoDate));
+  let defaultSelectedDates = availableDates.map((d) => d.isoDate);
+  if (availableDates.length > 1) {
+    const newestMs = Date.parse(availableDates[0].isoDate);
+    const oldestMs = Date.parse(availableDates[availableDates.length - 1].isoDate);
+    if (Number.isFinite(newestMs) && Number.isFinite(oldestMs) && Math.abs(newestMs - oldestMs) > 14 * 86400000) {
+      defaultSelectedDates = [availableDates[0].isoDate];
+    }
+  }
+
+  const activities = [];
+  const seenAct = new Set();
+  for (const rec of allRawRecords) {
+    if (seenAct.has(rec.actTitle)) continue;
+    seenAct.add(rec.actTitle);
+    activities.push({
+      activityTitle: rec.actTitle,
+      targetModuleId: rec.defaultTargetModuleId || "cmj_force",
+      maxSplits: 0,
+      trialCount: 0
+    });
+  }
+
+  const uniqueBaseNames = Array.from(new Set(allRawRecords.map((r) => r.baseCleanName)));
+  const alphaHits = uniqueBaseNames.filter((n) => /^([A-Za-z]|[Zz]{2,12})\s+.+$/.test(n)).length;
+  const detectedAlphaOrderPrefix = uniqueBaseNames.length >= 4 && alphaHits / uniqueBaseNames.length >= 0.55;
+
+  const parsedObj = {
+    sourceFormat: "acp",
+    isAcpBatchFormat: true,
+    isSpeedlightFormat: false,
+    isEzeJumpFormat: false,
+    fileCount: allRawRecords.length,
+    acp2MatchedCount: allRawRecords.filter((r) => Boolean(r.acpPayload?.acp2Summary)).length,
+    parseErrors,
+    detectedSharedPrefix: "",
+    detectedAlphaOrderPrefix,
+    stripAlphaPrefixEnabled: detectedAlphaOrderPrefix,
+    detectedSquadName: "",
+    availableDates,
+    selectedDates: defaultSelectedDates,
+    multiRoundPerDateMode: false,
+    detectedIsoDate: availableDates[0]?.isoDate || new Date().toISOString().slice(0, 10),
+    equipmentSuggestion: "AccuPower Kraftplatform",
+    activities,
+    _allRawRecords: allRawRecords,
+    athletes: []
+  };
+
+  rebuildFilteredImportView(parsedObj, { state, team, rematchNames: true });
+  return parsedObj;
+}

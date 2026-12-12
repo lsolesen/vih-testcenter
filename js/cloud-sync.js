@@ -312,45 +312,85 @@ function serializeAthleteForCloud(ath) {
   ));
 }
 
+function stripCurveRowsFromTrials(trialsByModule) {
+  if (!trialsByModule || typeof trialsByModule !== "object") return {};
+  const out = {};
+  for (const [modId, bucket] of Object.entries(trialsByModule)) {
+    if (!bucket || typeof bucket !== "object") continue;
+    const trials = Array.isArray(bucket.trials)
+      ? bucket.trials.map((tr) => {
+          if (!tr || typeof tr !== "object") return tr;
+          const { rowsEncoded, rows, ...rest } = tr;
+          return rest;
+        })
+      : [];
+    out[modId] = { ...bucket, trials };
+  }
+  return out;
+}
+
 function serializeMetaForCloud(state) {
-  const lightTrashAthletes = (state.trash?.athletes || []).slice(0, 30).map((item) => ({
+  let lightTrashAthletes = (state.trash?.athletes || []).slice(0, 25).map((item) => ({
     trashId: item.trashId,
     deletedAt: item.deletedAt,
     athlete: item.athlete
-      ? { ...item.athlete, tests: (item.athlete.tests || []).map((t) => ({ ...t, trialsByModule: compactForceTrialsForCloud(t.trialsByModule, 200) })) }
+      ? {
+          ...item.athlete,
+          tests: (item.athlete.tests || []).map((t) => ({
+            ...t,
+            trialsByModule: stripCurveRowsFromTrials(t.trialsByModule)
+          }))
+        }
       : null
   }));
-  const lightTrashTests = (state.trash?.tests || []).slice(0, 45).map((item) => ({
+  let lightTrashTests = (state.trash?.tests || []).slice(0, 35).map((item) => ({
     trashId: item.trashId,
     deletedAt: item.deletedAt,
     athleteId: item.athleteId,
     athleteName: item.athleteName,
-    test: item.test ? { ...item.test, trialsByModule: compactForceTrialsForCloud(item.test.trialsByModule, 200) } : null
+    test: item.test
+      ? { ...item.test, trialsByModule: stripCurveRowsFromTrials(item.test.trialsByModule) }
+      : null
   }));
 
-  return sanitizeFirestoreValue(JSON.parse(
-    JSON.stringify({
-      updatedAt: Date.now(),
-      labSettingsSync: {
-        disciplines: state.labSettings?.disciplines || [],
-        teams: state.labSettings?.teams || [],
-        customTestModules: state.labSettings?.customTestModules || [],
-        knownEquipmentByCat: state.labSettings?.knownEquipmentByCat || {},
-        defaultEquipmentByModule: state.labSettings?.defaultEquipmentByModule || {},
-        knownTesters: state.labSettings?.knownTesters || [],
-        lastTester: state.labSettings?.lastTester || "",
-        knownTeamCategories: state.labSettings?.knownTeamCategories || [],
-        dismissedMergePairs: state.labSettings?.dismissedMergePairs || [],
-        doNotMergeIds: state.labSettings?.doNotMergeIds || [],
-        orgName: state.labSettings?.branding?.orgName || ""
-      },
-      deletedIds: {
-        athletes: Array.from(new Set((state.deletedIds?.athletes || []).map(String))),
-        tests: Array.from(new Set((state.deletedIds?.tests || []).map(String)))
-      },
-      trash: { athletes: lightTrashAthletes, tests: lightTrashTests }
-    })
-  ));
+  const buildPayload = (tAthletes, tTests) => ({
+    updatedAt: Date.now(),
+    labSettingsSync: {
+      disciplines: state.labSettings?.disciplines || [],
+      teams: state.labSettings?.teams || [],
+      customTestModules: state.labSettings?.customTestModules || [],
+      knownEquipmentByCat: state.labSettings?.knownEquipmentByCat || {},
+      defaultEquipmentByModule: state.labSettings?.defaultEquipmentByModule || {},
+      knownTesters: state.labSettings?.knownTesters || [],
+      lastTester: state.labSettings?.lastTester || "",
+      knownTeamCategories: state.labSettings?.knownTeamCategories || [],
+      dismissedMergePairs: state.labSettings?.dismissedMergePairs || [],
+      doNotMergeIds: state.labSettings?.doNotMergeIds || [],
+      orgName: state.labSettings?.branding?.orgName || ""
+    },
+    deletedIds: {
+      athletes: Array.from(new Set((state.deletedIds?.athletes || []).map(String))),
+      tests: Array.from(new Set((state.deletedIds?.tests || []).map(String)))
+    },
+    trash: { athletes: tAthletes, tests: tTests }
+  });
+
+  // Hard Firestore 1 MiB document size guard (~750 KB safe ceiling for UTF-8 JSON)
+  const MAX_META_BYTES = 750000;
+  let payload = buildPayload(lightTrashAthletes, lightTrashTests);
+  let jsonStr = JSON.stringify(payload);
+  while (jsonStr.length > MAX_META_BYTES && (lightTrashTests.length > 0 || lightTrashAthletes.length > 0)) {
+    if (lightTrashTests.length > 0) lightTrashTests = lightTrashTests.slice(0, Math.floor(lightTrashTests.length / 2));
+    else lightTrashAthletes = lightTrashAthletes.slice(0, Math.floor(lightTrashAthletes.length / 2));
+    payload = buildPayload(lightTrashAthletes, lightTrashTests);
+    jsonStr = JSON.stringify(payload);
+  }
+  if (jsonStr.length > MAX_META_BYTES) {
+    payload = buildPayload([], []);
+    jsonStr = JSON.stringify(payload);
+  }
+
+  return sanitizeFirestoreValue(JSON.parse(jsonStr));
 }
 
 function stopSnapshotOnly() {
@@ -637,30 +677,25 @@ function startRealtimeListener(sdk, getCurrentLocalState, bootStartMs = performa
     }
   );
 
-  // Use includeMetadataChanges so we know when instant IndexedDB cache vs live server responds!
+  // Do NOT pass includeMetadataChanges:true — on 1,000+ athlete workspaces, metadata transitions re-emit all 1,000 docs 1-3s after boot!
+  let hasMergedInitialSnapshot = false;
   unsubscribeSnapshot = sdk.onSnapshot(
     colRef,
-    { includeMetadataChanges: true },
     (snapshot) => {
       const fromCache = Boolean(snapshot.metadata?.fromCache);
       cloudTelemetry.remoteAthleteCount = snapshot.size;
 
-      if (!fromCache && !hasReceivedInitialServerSnapshot) {
+      if (!hasReceivedInitialServerSnapshot) {
         hasReceivedInitialServerSnapshot = true;
-        const connectElapsed = Math.max(1, Math.round(performance.now() - bootStartMs));
-        cloudTelemetry.connectDurationMs = connectElapsed;
-        cloudTelemetry.lastSyncAt = Date.now();
-        // Keep ping manual-only so Firestore is only pinged when clicking Test Ping
-      } else if (!fromCache) {
-        cloudTelemetry.lastSyncAt = Date.now();
-      } else if (!hasReceivedInitialServerSnapshot) {
-        cloudTelemetry.fromLocalCacheFirst = true;
+        cloudTelemetry.connectDurationMs = Math.max(1, Math.round(performance.now() - bootStartMs));
       }
+      cloudTelemetry.lastSyncAt = Date.now();
+      if (fromCache) cloudTelemetry.fromLocalCacheFirst = true;
 
-      // Incremental optimization: after initial full merge, only merge modified/added docs (`docChanges()`) instead of re-diffing all 30+ athletes!
+      // Incremental docChanges: after initial snapshot, ONLY deserialize documents whose actual data changed!
       const docsToMerge = [];
       const changes = typeof snapshot.docChanges === "function" ? snapshot.docChanges() : null;
-      const useIncremental = hasReceivedInitialServerSnapshot && changes && changes.length > 0 && changes.length < snapshot.size;
+      const useIncremental = hasMergedInitialSnapshot && Array.isArray(changes);
 
       if (useIncremental) {
         for (const ch of changes) {
@@ -698,6 +733,7 @@ function startRealtimeListener(sdk, getCurrentLocalState, bootStartMs = performa
         });
       }
 
+      hasMergedInitialSnapshot = true;
       if (docsToMerge.length > 0 && remoteDataCallback) {
         isApplyingRemote = true;
         try {

@@ -2,8 +2,8 @@
 // - Filter på Hold, Kategori (fx Højskoleelev / Efterskoleelev), Køn & Søg
 // - Rigtige Hold/Tag-chips med × og "+ Hold ▾" popover-vælger (aldrig afskårne tekstbokse!)
 // - Fungerende "← Tilbage til Hold"-knap + genvej til at importere deltagere på holdet
-import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags } from "../storage.js?v=35";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=35";
+import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=43";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
 
 let showArchivedMode = false;
 let userSearch = "";
@@ -15,6 +15,7 @@ let openDropdownAthId = null;
 let openTagPopoverAthId = null;
 let pendingBulkSex = null;
 let openedFromTeamsHub = false;
+let userRenderLimit = 120;
 
 let outsideUsersClickBound = false;
 
@@ -29,6 +30,7 @@ export function setUsersViewTeamFilter(teamTag, fromTeams = false) {
   pendingBulkSex = null;
   openDropdownAthId = null;
   openTagPopoverAthId = null;
+  userRenderLimit = 120;
 }
 
 export function clearUsersFromTeamsFlag() {
@@ -222,7 +224,7 @@ export function renderUsersView({
     </div>
 
     <div style="display:flex;flex-direction:column;gap:7px;" class="mt-8">
-      ${filtered.map((ath) => {
+      ${filtered.slice(0, userRenderLimit).map((ath) => {
         const tests = ath.tests || [];
         const isOpen = openDropdownAthId === ath.id;
         const isTagPopOpen = openTagPopoverAthId === ath.id;
@@ -329,12 +331,27 @@ export function renderUsersView({
           </div>
         </div>
       `}
+      ${filtered.length > userRenderLimit ? `
+        <div class="card" style="background:#f8fafc;border-style:dashed;">
+          <div class="card-body flex-between" style="padding:10px 14px;">
+            <span class="help-text">Viser <strong>${userRenderLimit}</strong> ud af <strong>${filtered.length}</strong> udøvere (filtrér eller søg ovenfor for straks at finde en bestemt person).</span>
+            <div class="btn-group">
+              <button type="button" id="uvShowMoreUsersBtn" class="btn btn-secondary btn-sm">+ Vis 150 flere</button>
+              <button type="button" id="uvShowAllUsersBtn" class="btn btn-ghost btn-sm">Vis alle (${filtered.length})</button>
+            </div>
+          </div>
+        </div>
+      ` : ""}
     </div>
   `;
 
   container.querySelector("#uvActiveTabBtn").onclick = () => { showArchivedMode = false; pendingBulkSex = null; rerenderSelf(); };
   container.querySelector("#uvArchTabBtn").onclick = () => { showArchivedMode = true; pendingBulkSex = null; rerenderSelf(); };
-  container.querySelector("#uvSearchInp").oninput = (e) => { userSearch = e.target.value; pendingBulkSex = null; rerenderSelf(); };
+  container.querySelector("#uvSearchInp").oninput = (e) => { userSearch = e.target.value; userRenderLimit = 120; pendingBulkSex = null; rerenderSelf(); };
+  const moreBtn = container.querySelector("#uvShowMoreUsersBtn");
+  if (moreBtn) moreBtn.onclick = () => { userRenderLimit += 150; rerenderSelf(); };
+  const allBtn = container.querySelector("#uvShowAllUsersBtn");
+  if (allBtn) allBtn.onclick = () => { userRenderLimit = filtered.length + 100; rerenderSelf(); };
 
   const b2t = container.querySelector("#uvBackToTeamsBtn");
   if (b2t) {
@@ -424,9 +441,10 @@ export function renderUsersView({
     const clean = Array.from(new Set(nextTagsArray.map((t) => String(t || "").trim()).filter(Boolean)));
     ath.profile.tags = clean;
     ath.profile.groupTag = clean.join(", ");
-    // Sync disciplineId if first tag matches a team
+    // Sync disciplineId & inherit any plannedRounds on teams matching the athlete's tags!
     const firstTm = teams.find((tm) => clean.some((t) => t.toLowerCase() === (tm.tag || tm.name || "").toLowerCase()));
     if (firstTm?.disciplineId) ath.profile.disciplineId = firstTm.disciplineId;
+    syncTeamPlannedRoundsForAllTags(ath, state.labSettings);
     ath.updatedAt = Date.now();
     onMutate({ athlete: ath, rerender: true });
   };

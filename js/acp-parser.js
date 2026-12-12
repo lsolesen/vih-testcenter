@@ -112,8 +112,30 @@ export function parseAcpFileText(rawText, fileName = "", acp2Text = "") {
   if (series.length < 20) throw new Error("For få målepunkter i .acp-filen.");
 
   let isoDate = "";
-  const dm = dateTimeRaw.match(/(\d{2})-(\d{2})-(\d{4})/);
-  if (dm) isoDate = `${dm[3]}-${dm[1]}-${dm[2]}`;
+  let timeShort = "";
+  const dtSrc = `${dateTimeRaw} ${fileName}`;
+  const dm = dtSrc.match(/(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+  if (dm) {
+    const a = parseInt(dm[1], 10);
+    const b = parseInt(dm[2], 10);
+    const yyyy = dm[3];
+    let mm = a, dd = b;
+    if (a > 12 && b <= 12) {
+      dd = a;
+      mm = b;
+    } else if (b > 12 && a <= 12) {
+      mm = a;
+      dd = b;
+    }
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      isoDate = `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+    }
+  } else {
+    const isoM = dtSrc.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (isoM) isoDate = `${isoM[1]}-${isoM[2]}-${isoM[3]}`;
+  }
+  const tmMatch = dtSrc.match(/\b(\d{2})[:-](\d{2})[:-](\d{2})\b/);
+  if (tmMatch) timeShort = `${tmMatch[1]}:${tmMatch[2]}`;
 
   const kind = detectAcpKind(kindHeader, fileName);
   const acp2Summary = acp2Text ? parseAcp2Summary(acp2Text) : null;
@@ -125,6 +147,7 @@ export function parseAcpFileText(rawText, fileName = "", acp2Text = "") {
     athleteRaw,
     dateTimeRaw,
     isoDate,
+    timeShort,
     sampleRate,
     bodyMassKg,
     acp2Summary,
@@ -782,4 +805,36 @@ export function validateAcpForTargetModule(parsed, targetModuleId, targetModuleN
   }
 
   return { ok: true };
+}
+
+
+export function extractCleanAthleteNameFromAcp(athleteRaw = "", fileName = "") {
+  let raw = String(athleteRaw || "").trim();
+  if (/^\d+\s*@\s*\d+/i.test(raw) || /body and load/i.test(raw) || /^\d{1,2}[./-]\d{1,2}[./-]\d{4}/.test(raw)) {
+    raw = "";
+  }
+  if (!raw && fileName) {
+    raw = String(fileName)
+      .replace(/\.acp2?$/i, "")
+      .replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}(?:\s+\d{2}[:-]\d{2}[:-]\d{2})?\b/g, "")
+      .replace(/\b(single\s+countermovement\s+jump|countermovement\s+jump|forces\s+only|drop\s+jump|squat\s+jump|abalakov|imtp|cmj|dj|sj)\b/gi, "")
+      .replace(/[_]+/g, " ")
+      .trim();
+  }
+  if (!raw) return { rawName: "Ukendt udøver", cleanName: "Ukendt udøver" };
+
+  let clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.includes(",")) {
+    const parts = clean.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 2) {
+      const [p1, p2] = parts;
+      if (p2.replace(/\./g, "").length <= 1 && p1.length >= 2) {
+        clean = `${p1} ${p2}`;
+      } else {
+        clean = `${p2} ${p1}`;
+      }
+    }
+  }
+  clean = clean.replace(/\s+/g, " ").trim();
+  return { rawName: raw, cleanName: clean || raw };
 }
