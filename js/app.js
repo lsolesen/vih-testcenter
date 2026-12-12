@@ -3,6 +3,8 @@ import {
   STORAGE_KEY,
   STATIC_DEFAULT_LOGO_CANDIDATES,
   loadState,
+  readStateFromIndexedDb,
+  clearIndexedDbState,
   hydrateStateFromIndexedDb,
   saveState,
   flushSaveStateNow,
@@ -12,8 +14,12 @@ import {
   getAllTestModules,
   getDisciplineById,
   getStandardModulesForAthlete,
+  inferTeamCategoryFromName,
+  teamCategoryToDefaultAthleteCategory,
   parseAthleteTags,
   recomputeTestSessionMetrics,
+  upsertPlannedRoundOnTeam,
+  syncTeamPlannedRoundsForAllTags,
   uid
 } from "./storage.js?v=43";
 import { installGlobalFocusGuard } from "./focus-guard.js?v=43";
@@ -765,15 +771,28 @@ function setupSettingsAndCloudModal() {
       const incoming = JSON.parse(await file.text());
       const merge = document.getElementById("mergeImportCheckbox").checked;
       if (!merge) {
+        delete incoming._storedInIndexedDb;
+        delete incoming._isUnsavedSeedFallback;
         state = ensureLabSettings(incoming);
-        persistAndSync({ syncMeta: true, rerender: true });
-        alert(`✓ JSON-backup indlæst (erstattede lokal database — ${(state.athletes || []).length} personer).`);
+        for (const ath of state.athletes || []) {
+          if (ath?.id) unmarkAthleteDeleted(ath.id);
+        }
+        const savedOk = await flushSaveStateNow(state);
+        renderApp();
+        queueCloudSync({ athletes: state.athletes || [], syncMeta: true, state });
+        if (!savedOk) {
+          alert("⚠️ Data er indlæst i hukommelsen, men browseren blokerede skrivning til IndexedDB.");
+        } else {
+          alert(`✓ JSON-backup indlæst direkte i IndexedDB (erstattede lokal database — ${(state.athletes || []).length} personer).`);
+        }
       } else {
         const stats = mergeIncomingJsonIntoState(state, incoming);
         ensureLabSettings(state);
-        persistAndSync({ syncMeta: true, rerender: true });
+        const savedOk = await flushSaveStateNow(state);
+        renderApp();
+        queueCloudSync({ athletes: stats.touchedAthletes || [], syncMeta: true, state });
         alert(
-          `✓ Fletning gennemført!\n` +
+          `✓ Fletning gennemført${savedOk ? " (gemt i IndexedDB)" : " (⚠️ IndexedDB-skrivning fejlede)"}!\n` +
           `• Nye personer: ${stats.athletesAdded}\n` +
           `• Eksisterende personer opdateret: ${stats.athletesMerged}\n` +
           `• Nye testrunder tilføjet: ${stats.testsAdded}\n` +
@@ -783,7 +802,8 @@ function setupSettingsAndCloudModal() {
       }
       e.target.value = "";
     } catch (err) {
-      alert("Ugyldig JSON-fil: " + err.message);
+      console.error("JSON-import fejl:", err);
+      alert("Kunne ikke indlæse JSON-fil: " + err.message);
     }
   };
   document.getElementById("loadSampleDataBtn").onclick = () => {
@@ -795,10 +815,12 @@ function setupSettingsAndCloudModal() {
     persistAndSync({ rerender: true });
     modal.classList.add("hidden");
   };
-  document.getElementById("resetAllStorageBtn").onclick = () => {
+  document.getElementById("resetAllStorageBtn").onclick = async () => {
     if (!confirm("Er du sikker på, at du vil nulstille alle lokale data til frisk start?")) return;
     localStorage.removeItem(STORAGE_KEY);
+    await clearIndexedDbState();
     state = loadState();
+    await flushSaveStateNow(state);
     renderApp();
     modal.classList.add("hidden");
   };
@@ -842,7 +864,7 @@ function setupSettingsAndCloudModal() {
 
   document.getElementById("emptyTrashBtn").onclick = () => {
     if (!confirm("Tøm papirkurven permanent?")) return;
-    state.trash = { athletes: [], tests: [] };
+    state.trash = { athletes: [], tests: [], rounds: [] };
     persistAndSync({ syncMeta: true, rerender: true });
     renderTrashList();
     refreshSettingsModalUi();
@@ -921,7 +943,7 @@ function refreshSettingsModalUi() {
     });
   }
 
-  const trashCnt = (state.trash?.athletes?.length || 0) + (state.trash?.tests?.length || 0);
+  const trashCnt = (state.trash?.athletes?.length || 0) + (state.trash?.tests?.length || 0) + (state.trash?.rounds?.length || 0);
   document.getElementById("settingsTrashCountBadge").textContent = String(trashCnt);
 
   const cfg = loadCloudConfig();
@@ -1339,11 +1361,21 @@ function registerPwaServiceWorker() {
     };
   });
 
-  // Multi-window / Multi-screen localStorage live sync on same PC
-  window.addEventListener("storage", (e) => {
+  // Multi-window / Multi-screen IndexedDB + localStorage live sync on same PC
+  window.addEventListener("storage", async (e) => {
     if (e.key === STORAGE_KEY && e.newValue) {
       try {
-        state = ensureLabSettings(JSON.parse(e.newValue));
+        const parsed = JSON.parse(e.newValue);
+        if (parsed && parsed._storedInIndexedDb) {
+          const idbState = await readStateFromIndexedDb();
+          if (idbState) {
+            delete idbState._storedInIndexedDb;
+            state = ensureLabSettings(idbState);
+            renderApp();
+          }
+          return;
+        }
+        state = ensureLabSettings(parsed);
         renderApp();
       } catch {}
     }
@@ -1369,16 +1401,159 @@ function registerPwaServiceWorker() {
 
 // ==================== FOOL-PROOF DEEP JSON MERGE (ATHLETE + ROUND + METRIC LEVEL) ====================
 function mergeIncomingJsonIntoState(targetState, incoming) {
-  const stats = { athletesAdded: 0, athletesMerged: 0, testsAdded: 0, testsMerged: 0, teamsAdded: 0 };
+  const stats = {
+    athletesAdded: 0,
+    athletesMerged: 0,
+    testsAdded: 0,
+    testsMerged: 0,
+    teamsAdded: 0,
+    touchedAthletes: []
+  };
   const norm = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const normSeason = (s) => norm(s).replace(/\b(\d{2})\s*-\s*(\d{2})\b/g, "$1/$2");
+  const tokenBagKey = (s) => normSeason(s).split(" ").filter(Boolean).sort().join(" ");
   const hasVal = (v) => v !== null && v !== undefined && v !== "";
 
   targetState.athletes = Array.isArray(targetState.athletes) ? targetState.athletes : [];
+  targetState.deletedIds = targetState.deletedIds || { athletes: [], tests: [] };
+  const deletedAthSet = new Set((targetState.deletedIds.athletes || []).map(String));
+  const deletedTstSet = new Set((targetState.deletedIds.tests || []).map(String));
+  const revivedAthIds = new Set();
+  const revivedTstIds = new Set();
 
-  const getTagSet = (prof) => {
-    const arr = Array.isArray(prof?.tags) ? prof.tags : (prof?.groupTag ? String(prof.groupTag).split(",") : []);
-    return new Set(arr.map((t) => norm(t)).filter(Boolean));
+  // 1. Flet hold FØRST og opbyg kanonisk tag-opslag (ID, navn, 25-26/25/26, ord-rækkefølge & sæson-fallback)
+  const canonicalTeamTagByKey = new Map();
+  const tokenBagCandidates = new Map();
+  const canonicalTagByTeamId = new Map();
+
+  const registerTeamAliases = (tmObj, canonTag) => {
+    const cleanCanon = String(canonTag || "").trim();
+    if (!cleanCanon) return;
+    if (tmObj?.id) canonicalTagByTeamId.set(String(tmObj.id), cleanCanon);
+    for (const rawAlias of [tmObj?.name, tmObj?.tag, cleanCanon]) {
+      if (!rawAlias) continue;
+      const k1 = norm(rawAlias);
+      const k2 = normSeason(rawAlias);
+      if (k1) canonicalTeamTagByKey.set(k1, cleanCanon);
+      if (k2) canonicalTeamTagByKey.set(k2, cleanCanon);
+      const bag = tokenBagKey(rawAlias);
+      if (bag) {
+        if (!tokenBagCandidates.has(bag)) tokenBagCandidates.set(bag, new Set());
+        tokenBagCandidates.get(bag).add(cleanCanon);
+      }
+    }
   };
+
+  targetState.labSettings = targetState.labSettings || {};
+  targetState.labSettings.teams = Array.isArray(targetState.labSettings.teams) ? targetState.labSettings.teams : [];
+  for (const exTm of targetState.labSettings.teams) {
+    const canon = String(exTm.name || exTm.tag || "").trim();
+    if (canon) {
+      exTm.name = canon;
+      exTm.tag = canon;
+      registerTeamAliases(exTm, canon);
+    }
+  }
+
+  for (const incTm of incoming.labSettings?.teams || []) {
+    if (!incTm?.name && !incTm?.tag) continue;
+    const incLabel = String(incTm.name || incTm.tag || "").trim();
+    const incKey = normSeason(incTm.tag || incTm.name);
+    const incBag = tokenBagKey(incLabel);
+    const existingTm = targetState.labSettings.teams.find((t) => {
+      if (incTm.id && t.id === incTm.id) return true;
+      if (normSeason(t.tag || t.name) === incKey || normSeason(t.name) === normSeason(incTm.name)) return true;
+      return false;
+    }) || (() => {
+      const bagMatches = targetState.labSettings.teams.filter((t) => tokenBagKey(t.name || t.tag) === incBag);
+      return bagMatches.length === 1 ? bagMatches[0] : null;
+    })();
+
+    if (!existingTm) {
+      incTm.name = incLabel;
+      incTm.tag = incLabel;
+      targetState.labSettings.teams.push(incTm);
+      stats.teamsAdded++;
+      registerTeamAliases(incTm, incLabel);
+    } else {
+      const canon = String(existingTm.tag || existingTm.name || "").trim();
+      registerTeamAliases(incTm, canon);
+      if (!existingTm.teamCategory && incTm.teamCategory) existingTm.teamCategory = incTm.teamCategory;
+      if (Array.isArray(incTm.plannedRounds)) {
+        for (const pr of incTm.plannedRounds) {
+          upsertPlannedRoundOnTeam(existingTm, pr);
+        }
+      }
+    }
+  }
+
+  const inferSeasonSlugFromTests = (tests) => {
+    for (const t of tests || []) {
+      const m = String(t?.date || "").match(/^(\d{4})-(\d{2})/);
+      if (m) {
+        const yr = parseInt(m[1], 10);
+        const mo = parseInt(m[2], 10);
+        const startYr = mo >= 7 ? yr : yr - 1;
+        const y1 = String(startYr % 100).padStart(2, "0");
+        const y2 = String((startYr + 1) % 100).padStart(2, "0");
+        return `${y1}/${y2}`;
+      }
+    }
+    return "";
+  };
+
+  const resolveCanonicalTeamTag = (rawTag, athObj = null) => {
+    const clean = String(rawTag || "").trim();
+    if (!clean) return "";
+    const direct = canonicalTeamTagByKey.get(norm(clean)) || canonicalTeamTagByKey.get(normSeason(clean));
+    if (direct) return direct;
+    const bagSet = tokenBagCandidates.get(tokenBagKey(clean));
+    if (bagSet && bagSet.size === 1) return Array.from(bagSet)[0];
+
+    if (!/\b\d{2}\s*[/\-]\s*\d{2}\b/.test(clean) && athObj) {
+      const seasonSlug = inferSeasonSlugFromTests(athObj.tests);
+      if (seasonSlug) {
+        const withSeason = `${clean} ${seasonSlug}`;
+        const seasonMatch = canonicalTeamTagByKey.get(normSeason(withSeason));
+        if (seasonMatch) return seasonMatch;
+        const seasonBag = tokenBagCandidates.get(tokenBagKey(withSeason));
+        if (seasonBag && seasonBag.size === 1) return Array.from(seasonBag)[0];
+      }
+    }
+    return clean;
+  };
+
+  const extractIncomingTags = (athObj) => {
+    const prof = athObj?.profile || {};
+    const rawParts = [
+      ...(Array.isArray(prof.tags) ? prof.tags : []),
+      prof.groupTag || "",
+      prof.teamTag || "",
+      prof.teamName || "",
+      athObj?.teamTag || "",
+      athObj?.teamName || ""
+    ];
+    const teamIdRef = prof.teamId || athObj?.teamId || "";
+    if (teamIdRef && canonicalTagByTeamId.has(String(teamIdRef))) {
+      rawParts.push(canonicalTagByTeamId.get(String(teamIdRef)));
+    }
+    const seen = new Set();
+    const out = [];
+    for (const chunk of rawParts) {
+      for (const piece of String(chunk || "").split(/[,;]+/)) {
+        const resolved = resolveCanonicalTeamTag(piece, athObj);
+        if (!resolved || resolved.includes("@")) continue;
+        const low = norm(resolved);
+        if (!seen.has(low)) {
+          seen.add(low);
+          out.push(resolved);
+        }
+      }
+    }
+    return out;
+  };
+
+  const getTagSet = (athObj) => new Set(extractIncomingTags(athObj).map((t) => norm(t)).filter(Boolean));
 
   const extractSeasonYears = (ath) => {
     const yrs = new Set();
@@ -1386,7 +1561,7 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       const m = String(t?.date || "").match(/^(\d{4})-/);
       if (m) yrs.add(parseInt(m[1], 10));
     }
-    for (const tg of getTagSet(ath?.profile)) {
+    for (const tg of getTagSet(ath)) {
       const m2 = tg.match(/\b(\d{2})\s*[/\-]\s*(\d{2})\b/);
       if (m2) {
         const y1 = parseInt(m2[1], 10);
@@ -1411,8 +1586,7 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
   const isShortInitialName = (nameStr) => {
     const toks = norm(nameStr).split(" ").filter(Boolean);
     if (toks.length < 2) return true;
-    const last = toks[toks.length - 1];
-    return last.length <= 1;
+    return toks[toks.length - 1].length <= 1;
   };
 
   const areYearsCompatible = (a, b, maxGapYears = 2) => {
@@ -1430,17 +1604,15 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
   };
 
   const findMatchingAthlete = (incAth) => {
-    // 1. Exact ID match (still guard against conflicting DOBs or huge year gaps if an old import reused an ID)
     if (incAth.id) {
       const byId = targetState.athletes.find((a) => a.id === incAth.id);
       if (byId && !hasConflictingDob(byId, incAth)) return byId;
     }
     const incName = norm(incAth.profile?.name);
     if (!incName) return null;
-    const incTags = getTagSet(incAth.profile);
+    const incTags = getTagSet(incAth);
     const incDob = String(incAth.profile?.dob || "").trim();
 
-    // 2. Same normalized name + exact same DOB
     if (incDob) {
       const byNameAndDob = targetState.athletes.find(
         (a) => norm(a.profile?.name) === incName && String(a.profile?.dob || "").trim() === incDob
@@ -1448,12 +1620,11 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       if (byNameAndDob) return byNameAndDob;
     }
 
-    // 3. Same normalized name + overlapping team/tag (with DOB guard)
     if (incTags.size > 0) {
       const byNameAndTag = targetState.athletes.find((a) => {
         if (norm(a.profile?.name) !== incName) return false;
         if (hasConflictingDob(a, incAth)) return false;
-        const exTags = getTagSet(a.profile);
+        const exTags = getTagSet(a);
         for (const t of incTags) {
           if (exTags.has(t)) return true;
         }
@@ -1462,8 +1633,6 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       if (byNameAndTag) return byNameAndTag;
     }
 
-    // 4. Fallback: NEVER auto-merge short initial-only names (e.g. "Mads L") without shared tag/DOB,
-    //    and NEVER auto-merge across different school cohorts (> 2 years apart)!
     if (isShortInitialName(incName)) return null;
 
     const incDisc = incAth.profile?.disciplineId || "";
@@ -1474,27 +1643,22 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       if (!areYearsCompatible(a, incAth, 2)) return false;
       return true;
     });
-    if (sameNamePool.length === 1) return sameNamePool[0];
-    return null;
+    return sameNamePool.length === 1 ? sameNamePool[0] : null;
   };
 
-  const mergeTestSession = (exT, incT, athProfile) => {
+  const mergeTestSession = (exT, incT) => {
     const incNewer = (incT.updatedAt || 0) >= (exT.updatedAt || 0);
-
-    // Basale data: never overwrite non-empty with empty
     if (hasVal(incT.weightKg) && (!hasVal(exT.weightKg) || incNewer)) exT.weightKg = incT.weightKg;
     if (hasVal(incT.heightCm) && (!hasVal(exT.heightCm) || incNewer)) exT.heightCm = incT.heightCm;
     if (hasVal(incT.date) && !hasVal(exT.date)) exT.date = incT.date;
     if (hasVal(incT.roundLabel) && !hasVal(exT.roundLabel)) exT.roundLabel = incT.roundLabel;
     if (hasVal(incT.comment) && (!hasVal(exT.comment) || incNewer)) exT.comment = incT.comment;
 
-    // Union activeModules & jumpReachVariants
     exT.activeModules = Array.from(new Set([...(exT.activeModules || []), ...(incT.activeModules || [])]));
     if (Array.isArray(incT.jumpReachVariants) && incT.jumpReachVariants.length) {
       exT.jumpReachVariants = Array.from(new Set([...(exT.jumpReachVariants || []), ...incT.jumpReachVariants]));
     }
 
-    // Merge moduleEquipment & equipment
     exT.equipment = { ...(exT.equipment || {}) };
     if (hasVal(incT.equipment?.tester) && (!hasVal(exT.equipment.tester) || incNewer)) {
       exT.equipment.tester = incT.equipment.tester;
@@ -1504,15 +1668,11 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       if (hasVal(mv) && (!hasVal(exT.moduleEquipment[mk]) || incNewer)) exT.moduleEquipment[mk] = mv;
     }
 
-    // Metric-level merge (preserves existing metrics not present in incoming!)
     exT.metrics = { ...(exT.metrics || {}) };
     for (const [k, v] of Object.entries(incT.metrics || {})) {
-      if (hasVal(v) && (!hasVal(exT.metrics[k]) || incNewer)) {
-        exT.metrics[k] = v;
-      }
+      if (hasVal(v) && (!hasVal(exT.metrics[k]) || incNewer)) exT.metrics[k] = v;
     }
 
-    // Scalar & coupled trials merge
     exT.scalarTrials = { ...(exT.scalarTrials || {}) };
     for (const [k, arr] of Object.entries(incT.scalarTrials || {})) {
       if (Array.isArray(arr) && arr.length && (!Array.isArray(exT.scalarTrials[k]) || !exT.scalarTrials[k].length || incNewer)) {
@@ -1526,7 +1686,6 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       }
     }
 
-    // Force-plate trialsByModule merge by trial id
     exT.trialsByModule = { ...(exT.trialsByModule || {}) };
     for (const [modId, incModObj] of Object.entries(incT.trialsByModule || {})) {
       const incTrials = Array.isArray(incModObj?.trials) ? incModObj.trials : [];
@@ -1542,22 +1701,73 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       }
     }
 
-    exT.updatedAt = Math.max(exT.updatedAt || 0, incT.updatedAt || Date.now());
-    try { recomputeTestSessionMetrics(exT, athProfile); } catch {}
+    exT.updatedAt = Date.now();
+    try { recomputeTestSessionMetrics(exT, targetState.labSettings); } catch {}
+  };
+
+  const ensureTeamExistsForTag = (tagStr, sampleAth) => {
+    const clean = String(tagStr || "").trim();
+    if (!clean) return;
+    if (canonicalTeamTagByKey.has(norm(clean)) || canonicalTeamTagByKey.has(normSeason(clean))) return;
+    const tCat = inferTeamCategoryFromName({ name: clean });
+    const discId = sampleAth?.profile?.disciplineId || (targetState.labSettings?.disciplines?.[0]?.id || "fodbold");
+    const newTm = {
+      id: uid("team"),
+      name: clean,
+      tag: clean,
+      disciplineId: discId,
+      teamCategory: tCat,
+      customModules: null
+    };
+    targetState.labSettings.teams.push(newTm);
+    stats.teamsAdded++;
+    registerTeamAliases(newTm, clean);
   };
 
   for (const incAth of incoming.athletes || []) {
     if (!incAth) continue;
+    incAth.profile = incAth.profile || {};
+    const incomingCanonicalTags = extractIncomingTags(incAth);
+    incAth.profile.tags = incomingCanonicalTags;
+    incAth.profile.groupTag = incomingCanonicalTags.join(", ");
+    incAth.profile.archived = false;
+
+    if (!String(incAth.id || "").startsWith("seed_") && incAth.profile.category === "Eksempel") {
+      const inferredCat = inferTeamCategoryFromName({ name: incomingCanonicalTags[0] || "" });
+      incAth.profile.category = teamCategoryToDefaultAthleteCategory(inferredCat);
+    }
+    for (const tg of incomingCanonicalTags) {
+      ensureTeamExistsForTag(tg, incAth);
+    }
+
     const match = findMatchingAthlete(incAth);
     if (!match) {
+      incAth.id = incAth.id || uid("ath");
+      incAth.updatedAt = Date.now();
+      revivedAthIds.add(String(incAth.id));
+      unmarkAthleteDeleted(incAth.id);
+      for (const tst of incAth.tests || []) {
+        if (tst?.id) {
+          revivedTstIds.add(String(tst.id));
+          try { recomputeTestSessionMetrics(tst, targetState.labSettings); } catch {}
+        }
+      }
       targetState.athletes.push(incAth);
+      stats.touchedAthletes.push(incAth);
       stats.athletesAdded++;
       stats.testsAdded += (incAth.tests || []).length;
       continue;
     }
 
-    // Merge profile without wiping existing fields
+    revivedAthIds.add(String(match.id));
+    unmarkAthleteDeleted(match.id);
+    if (incAth.id) {
+      revivedAthIds.add(String(incAth.id));
+      unmarkAthleteDeleted(incAth.id);
+    }
+
     match.profile = match.profile || {};
+    match.profile.archived = false;
     const ip = incAth.profile || {};
     if (hasVal(ip.dob) && !hasVal(match.profile.dob)) match.profile.dob = ip.dob;
     if (hasVal(ip.email) && !hasVal(match.profile.email)) match.profile.email = ip.email;
@@ -1569,25 +1779,23 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
       match.profile.consentAccepted = true;
       match.profile.consentAcceptedAt = match.profile.consentAcceptedAt || ip.consentAcceptedAt || Date.now();
     }
-    // Union tags case-insensitively
-    const existingTags = Array.isArray(match.profile.tags) ? [...match.profile.tags] : [];
+
+    const existingTags = extractIncomingTags(match);
     const seenTags = new Set(existingTags.map((t) => norm(t)));
-    for (const t of Array.isArray(ip.tags) ? ip.tags : []) {
+    for (const t of incomingCanonicalTags) {
       const nt = norm(t);
       if (nt && !seenTags.has(nt)) {
         seenTags.add(nt);
-        existingTags.push(String(t).trim());
+        existingTags.push(t);
       }
     }
     match.profile.tags = existingTags;
-    if (!hasVal(match.profile.groupTag) && existingTags.length) {
-      match.profile.groupTag = existingTags[0];
-    }
+    match.profile.groupTag = existingTags.join(", ");
 
-    // Merge tests round-by-round (never deleting existing rounds!)
     match.tests = Array.isArray(match.tests) ? match.tests : [];
     for (const incT of incAth.tests || []) {
       if (!incT) continue;
+      if (incT.id) revivedTstIds.add(String(incT.id));
       const incRl = norm(incT.roundLabel || incT.name);
       const exT = match.tests.find((t) => {
         if (incT.id && t.id === incT.id) return true;
@@ -1597,39 +1805,32 @@ function mergeIncomingJsonIntoState(targetState, incoming) {
         return false;
       });
       if (!exT) {
+        try { recomputeTestSessionMetrics(incT, targetState.labSettings); } catch {}
         match.tests.push(incT);
         stats.testsAdded++;
       } else {
-        mergeTestSession(exT, incT, match.profile);
+        if (exT.id) revivedTstIds.add(String(exT.id));
+        mergeTestSession(exT, incT);
         stats.testsMerged++;
       }
     }
     match.tests.sort((a, b) => (a.date || "").localeCompare(b.date || ""));
-    match.updatedAt = Math.max(match.updatedAt || 0, incAth.updatedAt || Date.now());
+    match.updatedAt = Date.now();
+    stats.touchedAthletes.push(match);
     stats.athletesMerged++;
   }
 
-  // Merge teams, disciplines, customTestModules & known lists
-  targetState.labSettings = targetState.labSettings || {};
-  targetState.labSettings.teams = Array.isArray(targetState.labSettings.teams) ? targetState.labSettings.teams : [];
-  for (const incTm of incoming.labSettings?.teams || []) {
-    if (!incTm?.name) continue;
-    const incTag = norm(incTm.tag || incTm.name);
-    const existingTm = targetState.labSettings.teams.find(
-      (t) => t.id === incTm.id || norm(t.tag || t.name) === incTag
-    );
-    if (!existingTm) {
-      targetState.labSettings.teams.push(incTm);
-      stats.teamsAdded++;
-    } else {
-      if (!existingTm.teamCategory && incTm.teamCategory) existingTm.teamCategory = incTm.teamCategory;
-      if (Array.isArray(incTm.plannedRounds)) {
-        for (const pr of incTm.plannedRounds) {
-          upsertPlannedRoundOnTeam(existingTm, pr);
-        }
-      }
-    }
+  for (const id of revivedAthIds) deletedAthSet.delete(id);
+  for (const id of revivedTstIds) deletedTstSet.delete(id);
+  targetState.deletedIds.athletes = Array.from(deletedAthSet);
+  targetState.deletedIds.tests = Array.from(deletedTstSet);
+  if (Array.isArray(targetState.trash?.athletes)) {
+    targetState.trash.athletes = targetState.trash.athletes.filter((x) => !revivedAthIds.has(String(x?.athlete?.id || "")));
   }
+  if (Array.isArray(targetState.trash?.tests)) {
+    targetState.trash.tests = targetState.trash.tests.filter((x) => !revivedTstIds.has(String(x?.test?.id || "")));
+  }
+
   if (Array.isArray(incoming.labSettings?.disciplines)) {
     targetState.labSettings.disciplines = Array.isArray(targetState.labSettings.disciplines) ? targetState.labSettings.disciplines : [];
     for (const incD of incoming.labSettings.disciplines) {

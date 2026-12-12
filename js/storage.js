@@ -619,15 +619,27 @@ export function normalizeSexValue(rawSex) {
 
 export function parseAthleteTags(profileOrRaw) {
   let raw = "";
-  if (typeof profileOrRaw === "string") raw = profileOrRaw;
-  else if (profileOrRaw && typeof profileOrRaw === "object") {
-    if (Array.isArray(profileOrRaw.tags) && profileOrRaw.tags.length) raw = profileOrRaw.tags.join(", ");
-    else raw = profileOrRaw.groupTag || "";
+  if (typeof profileOrRaw === "string") {
+    raw = profileOrRaw;
+  } else if (profileOrRaw && typeof profileOrRaw === "object") {
+    const cleanArr = Array.isArray(profileOrRaw.tags)
+      ? profileOrRaw.tags.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    if (cleanArr.length) raw = cleanArr.join(", ");
+    else raw = profileOrRaw.groupTag || profileOrRaw.teamTag || profileOrRaw.teamName || "";
   }
-  return String(raw || "")
-    .split(/[,;]+/)
-    .map((t) => t.trim())
-    .filter((t) => Boolean(t) && !t.includes("@"));
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || "").split(/[,;]+/)) {
+    const t = part.trim();
+    if (!t || t.includes("@")) continue;
+    const low = t.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(t);
+    }
+  }
+  return out;
 }
 
 export function getAllTestModules(labSettings) {
@@ -1053,6 +1065,7 @@ export function recomputeTestSessionMetrics(session, labSettings = null) {
   m.yoyo_ir2_vo2 = ir2M !== null && ir2M > 0 ? +(ir2M * 0.0136 + 45.3).toFixed(1) : null;
 
   session._metricsReadyV36 = true;
+  session._flightWindowFixedV44 = true;
   return session;
 }
 
@@ -1393,6 +1406,24 @@ export function ensureLabSettings(state) {
     }
   }
   for (const tm of state.labSettings.teams || []) {
+    const cleanName = String(tm.name || tm.tag || "").trim();
+    const oldTag = String(tm.tag || "").trim();
+    if (cleanName) {
+      tm.name = cleanName;
+      if (!oldTag) {
+        tm.tag = cleanName;
+      } else if (oldTag !== cleanName) {
+        const oldLow = oldTag.toLowerCase();
+        for (const ath of state.athletes || []) {
+          const curTags = parseAthleteTags(ath.profile);
+          if (curTags.some((t) => t.toLowerCase() === oldLow)) {
+            ath.profile.tags = Array.from(new Set(curTags.map((t) => (t.toLowerCase() === oldLow ? cleanName : t))));
+            ath.profile.groupTag = ath.profile.tags.join(", ");
+          }
+        }
+        tm.tag = cleanName;
+      }
+    }
     if (!tm.sex || !["Mand", "Kvinde", "Begge"].includes(tm.sex)) {
       tm.sex = getEffectiveTeamSex(tm);
     }
@@ -1544,15 +1575,21 @@ export function ensureLabSettings(state) {
       if (Array.isArray(t.activeModules) && t.activeModules.includes("strength_pull")) {
         t.activeModules = Array.from(new Set(t.activeModules.map((id) => (id === "strength_pull" ? "imtp" : id))));
       }
+      const hasForceCurves = Boolean(
+        t.trialsByModule &&
+        Object.values(t.trialsByModule).some((b) => Array.isArray(b?.trials) && b.trials.some((tr) => tr?.rowsEncoded?.length))
+      );
       const needsLegacyFix =
         !t.metrics ||
         typeof t.metrics !== "object" ||
         t.metrics.cmj_height !== undefined ||
         t.metrics.jump_reach_cm !== undefined ||
         t.metrics.pull_strength_kg !== undefined ||
-        !t._metricsReadyV36;
+        !t._metricsReadyV36 ||
+        (hasForceCurves && !t._flightWindowFixedV44);
       if (needsLegacyFix) {
         recomputeTestSessionMetrics(t, state.labSettings);
+        if (hasForceCurves) t._flightWindowFixedV44 = true;
       }
     }
   }
@@ -1626,12 +1663,42 @@ export async function writeStateToIndexedDb(stateObj) {
     try {
       const tx = db.transaction(IDB_STORE_NAME, "readwrite");
       const store = tx.objectStore(IDB_STORE_NAME);
-      const req = store.put(stateObj, IDB_STATE_KEY);
-      req.onsuccess = () => {
-        _idbReadyCache = stateObj;
+      const cleanCopy = { ...stateObj };
+      delete cleanCopy._storedInIndexedDb;
+      delete cleanCopy._isUnsavedSeedFallback;
+      store.put(cleanCopy, IDB_STATE_KEY);
+      tx.oncomplete = () => {
+        _idbReadyCache = cleanCopy;
         resolve(true);
       };
-      req.onerror = () => resolve(false);
+      tx.onerror = (err) => {
+        console.error("IndexedDB transaktionsfejl:", tx.error || err);
+        resolve(false);
+      };
+      tx.onabort = (err) => {
+        console.error("IndexedDB skrivning afbrudt:", tx.error || err);
+        resolve(false);
+      };
+    } catch (err) {
+      console.error("IndexedDB put-fejl:", err);
+      resolve(false);
+    }
+  });
+}
+
+export async function clearIndexedDbState() {
+  const db = await openIdbDatabase();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
+      tx.objectStore(IDB_STORE_NAME).delete(IDB_STATE_KEY);
+      tx.oncomplete = () => {
+        _idbReadyCache = null;
+        resolve(true);
+      };
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -1639,12 +1706,15 @@ export async function writeStateToIndexedDb(stateObj) {
 }
 
 function buildCompactLocalStoragePointer(stateObj) {
-  // Keep lightweight settings/meta in localStorage when full state is large so >5MB curve archives never hit QuotaExceededError!
   try {
+    const slimSettings = { ...(stateObj.labSettings || {}) };
+    if (slimSettings.branding && String(slimSettings.branding.customLogoDataUrl || "").length > 60000) {
+      slimSettings.branding = { ...slimSettings.branding, customLogoDataUrl: "" };
+    }
     const slim = {
       activeAthleteId: stateObj.activeAthleteId || null,
       activeTestId: stateObj.activeTestId || null,
-      labSettings: stateObj.labSettings || {},
+      labSettings: slimSettings,
       trash: {
         athletes: [],
         tests: [],
@@ -1652,14 +1722,12 @@ function buildCompactLocalStoragePointer(stateObj) {
       },
       deletedIds: stateObj.deletedIds || { athletes: [], tests: [] },
       _storedInIndexedDb: true,
+      _savedAt: Date.now(),
       athletes: []
     };
-    const serialized = JSON.stringify(slim);
-    if (serialized.length < 1800000) {
-      localStorage.setItem(STORAGE_KEY, serialized);
-    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
   } catch {
-    // Ignore localStorage quota limits when IndexedDB holds the full dataset
+    // Ignorér localStorage-kvote; fuldt datasæt + kraftkurver ligger i IndexedDB
   }
 }
 
@@ -1669,20 +1737,19 @@ export function loadState() {
     if (!raw) {
       const seedSettings = JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS));
       const athletes = buildSeedAthletes(seedSettings);
-      const initial = ensureLabSettings({
+      return ensureLabSettings({
         activeAthleteId: athletes[0]?.id || null,
         activeTestId: athletes[0]?.tests?.[0]?.id || null,
         labSettings: seedSettings,
         trash: { athletes: [], tests: [], rounds: [] },
         deletedIds: { athletes: [], tests: [] },
+        _isUnsavedSeedFallback: true,
         athletes
       });
-      saveState(initial, { immediate: true });
-      return initial;
     }
     const parsed = JSON.parse(raw);
     return ensureLabSettings(parsed);
-  } catch (err) {
+  } catch {
     const athletes = buildSeedAthletes();
     return ensureLabSettings({
       activeAthleteId: athletes[0]?.id || null,
@@ -1690,6 +1757,7 @@ export function loadState() {
       labSettings: JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS)),
       trash: { athletes: [], tests: [], rounds: [] },
       deletedIds: { athletes: [], tests: [] },
+      _isUnsavedSeedFallback: true,
       athletes
     });
   }
@@ -1698,25 +1766,36 @@ export function loadState() {
 export async function hydrateStateFromIndexedDb(currentState) {
   try {
     const savedIdb = await readStateFromIndexedDb();
+    const curIsLegacyRealData =
+      Array.isArray(currentState?.athletes) &&
+      currentState.athletes.length > 0 &&
+      !currentState._storedInIndexedDb &&
+      !currentState._isUnsavedSeedFallback;
+
     if (!savedIdb || typeof savedIdb !== "object") {
-      // One-time migration from localStorage into IndexedDB if localStorage already has athletes
-      if (Array.isArray(currentState?.athletes) && currentState.athletes.length > 0) {
+      if (currentState) {
+        delete currentState._isUnsavedSeedFallback;
         await writeStateToIndexedDb(currentState);
+        buildCompactLocalStoragePointer(currentState);
       }
       return { state: currentState, hydratedFromIdb: false };
     }
+
+    delete savedIdb._storedInIndexedDb;
+    delete savedIdb._isUnsavedSeedFallback;
     const normalized = ensureLabSettings(savedIdb);
-    // If localStorage had newer updates (e.g. from another tab or before IDB existed), keep the newer one
-    const curHasRealData = Array.isArray(currentState?.athletes) && currentState.athletes.length > 0 && !currentState._storedInIndexedDb;
-    const idbHasData = Array.isArray(normalized?.athletes) && normalized.athletes.length > 0;
-    if (idbHasData && (!curHasRealData || (normalized.athletes.length >= currentState.athletes.length))) {
-      return { state: normalized, hydratedFromIdb: true };
-    }
-    if (curHasRealData) {
+    const idbCount = Array.isArray(normalized?.athletes) ? normalized.athletes.length : 0;
+    const curCount = curIsLegacyRealData ? currentState.athletes.length : 0;
+
+    if (curIsLegacyRealData && curCount > idbCount) {
       await writeStateToIndexedDb(currentState);
+      buildCompactLocalStoragePointer(currentState);
+      return { state: currentState, hydratedFromIdb: false };
     }
-    return { state: currentState, hydratedFromIdb: false };
-  } catch {
+
+    return { state: normalized, hydratedFromIdb: true };
+  } catch (err) {
+    console.error("IndexedDB hydreringsfejl:", err);
     return { state: currentState, hydratedFromIdb: false };
   }
 }
@@ -1725,22 +1804,24 @@ let _pendingSaveState = null;
 let _saveStateTimer = null;
 let _saveFlushListenersBound = false;
 
-function writeStateNow(target) {
-  if (!target) return;
+async function writeStateNow(target) {
+  if (!target) return false;
   if (!target?.labSettings) ensureLabSettings(target);
-  // Primary persistence: IndexedDB (handles multi-MB 200Hz force curves & 10-year histories comfortably)
-  void writeStateToIndexedDb(target);
+  delete target._storedInIndexedDb;
+  delete target._isUnsavedSeedFallback;
 
-  // Secondary fast mirror: localStorage if under ~3.2 MB, otherwise lightweight pointer so QuotaExceededError never breaks saves
+  const ok = await writeStateToIndexedDb(target);
+  if (ok) {
+    buildCompactLocalStoragePointer(target);
+    return true;
+  }
+
   try {
-    const fullStr = JSON.stringify(target);
-    if (fullStr.length <= 3300000) {
-      localStorage.setItem(STORAGE_KEY, fullStr);
-    } else {
-      buildCompactLocalStoragePointer(target);
-    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(target));
+    return true;
   } catch {
     buildCompactLocalStoragePointer(target);
+    return false;
   }
 }
 
@@ -1751,39 +1832,39 @@ export function flushSaveStateNow(explicitState = null) {
     _saveStateTimer = null;
   }
   _pendingSaveState = null;
-  if (!target) return;
-  writeStateNow(target);
+  if (!target) return Promise.resolve(false);
+  return writeStateNow(target);
 }
 
 export function saveState(state, { immediate = false } = {}) {
-  if (!state) return;
+  if (!state) return Promise.resolve(false);
   if (!state?.labSettings) ensureLabSettings(state);
   if (immediate || typeof window === "undefined") {
-    flushSaveStateNow(state);
-    return;
+    return flushSaveStateNow(state);
   }
   _pendingSaveState = state;
   if (!_saveFlushListenersBound) {
     _saveFlushListenersBound = true;
-    window.addEventListener("pagehide", () => flushSaveStateNow());
-    window.addEventListener("beforeunload", () => flushSaveStateNow());
+    window.addEventListener("pagehide", () => { void flushSaveStateNow(); });
+    window.addEventListener("beforeunload", () => { void flushSaveStateNow(); });
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") flushSaveStateNow();
+      if (document.visibilityState === "hidden") void flushSaveStateNow();
     });
   }
-  if (_saveStateTimer) return;
+  if (_saveStateTimer) return Promise.resolve(true);
   _saveStateTimer = setTimeout(() => {
     _saveStateTimer = null;
     const toWrite = _pendingSaveState;
     _pendingSaveState = null;
     if (!toWrite) return;
-    const writeFn = () => writeStateNow(toWrite);
+    const writeFn = () => { void writeStateNow(toWrite); };
     if (typeof window.requestIdleCallback === "function") {
       window.requestIdleCallback(writeFn, { timeout: 500 });
     } else {
       writeFn();
     }
   }, 180);
+  return Promise.resolve(true);
 }
 
 

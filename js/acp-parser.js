@@ -269,6 +269,57 @@ export function analyzeImtpSeries(series, {
   };
 }
 
+function findValidJumpFlightWindow(series, {
+  flightThresh = 22,
+  minFlightSec = 0.12,
+  maxFlightSec = 0.95
+} = {}) {
+  if (!Array.isArray(series) || series.length < 30) return null;
+  const n = series.length;
+  const candidates = [];
+  let curStart = -1;
+
+  for (let i = 0; i < n; i++) {
+    if (series[i].fz < flightThresh) {
+      if (curStart === -1) curStart = i;
+    } else if (curStart !== -1) {
+      // Only push windows that actually CLOSED before the recording ended (athlete re-landed on plate!)
+      candidates.push([curStart, i - 1]);
+      curStart = -1;
+    }
+  }
+
+  let best = null;
+  let bestDur = -1;
+  for (const [sIdx, eIdx] of candidates) {
+    const landIdx = Math.min(n - 1, eIdx + 1);
+    const dur = series[landIdx].t - series[sIdx].t;
+    if (dur < minFlightSec || dur > maxFlightSec) continue;
+
+    // Require genuine push-off force (> 250 N) within ~0.8 s prior to takeoff
+    const preLo = Math.max(0, sIdx - 160);
+    let prePeak = 0;
+    for (let k = preLo; k < sIdx; k++) {
+      if (series[k].fz > prePeak) prePeak = series[k].fz;
+    }
+    if (prePeak < 250) continue;
+
+    // Require genuine landing impact (> 250 N) within ~0.25 s after landing
+    const postHi = Math.min(n, landIdx + 40);
+    let postPeak = 0;
+    for (let k = landIdx; k < postHi; k++) {
+      if (series[k].fz > postPeak) postPeak = series[k].fz;
+    }
+    if (postPeak < 250) continue;
+
+    if (dur > bestDur) {
+      bestDur = dur;
+      best = { toIdx: sIdx, landIdx };
+    }
+  }
+  return best;
+}
+
 export function analyzeCmjSeries(series, {
   bodyMassKg = 60,
   heightMode = "flight",
@@ -286,26 +337,25 @@ export function analyzeCmjSeries(series, {
   for (let i = 0; i < quietN; i++) varSum += (series[i].fz - bwForceN) ** 2;
   const bwSd = Math.sqrt(varSum / Math.max(1, quietN));
 
-  const flightThresh = 22;
-  let bestStart = -1, bestEnd = -1, curStart = -1;
-  for (let i = 0; i < series.length; i++) {
-    if (series[i].fz < flightThresh) {
-      if (curStart === -1) curStart = i;
-      if (bestStart === -1 || (i - curStart) > (bestEnd - bestStart)) {
-        bestStart = curStart;
-        bestEnd = i;
-      }
-    } else {
-      curStart = -1;
-    }
+  // Estimate unloaded baseline in case of minor zero-offset drift, then locate true takeoff -> landing window
+  let minRoll = Infinity;
+  for (let i = 0; i <= series.length - 12; i += 3) {
+    let s = 0;
+    for (let k = 0; k < 12; k++) s += series[i + k].fz;
+    const m = s / 12;
+    if (m < minRoll) minRoll = m;
   }
-  if (bestStart === -1 || bestEnd - bestStart < 15) {
-    bestStart = Math.floor(series.length * 0.5);
-    bestEnd = Math.min(series.length - 2, bestStart + 40);
-  }
+  const dynamicFlightThresh = Math.max(22, (Number.isFinite(minRoll) && minRoll > 0 && minRoll < 65 ? minRoll : 0) + 20);
+  const validWin = findValidJumpFlightWindow(series, { flightThresh: dynamicFlightThresh });
 
-  const toIdx = bestStart;
-  const landIdx = Math.min(series.length - 1, bestEnd + 1);
+  let toIdx, landIdx;
+  if (validWin) {
+    toIdx = validWin.toIdx;
+    landIdx = validWin.landIdx;
+  } else {
+    toIdx = Math.floor(series.length * 0.5);
+    landIdx = Math.min(series.length - 1, toIdx + 40);
+  }
   const tTakeoff = series[toIdx].t;
   const tLanding = series[landIdx].t;
   const tFlight = Math.max(0, tLanding - tTakeoff);
@@ -438,26 +488,25 @@ export function analyzeSjSeries(series, {
   for (let i = 0; i < quietN; i++) varSum += (series[i].fz - bwForceN) ** 2;
   const bwSd = Math.sqrt(varSum / Math.max(1, quietN));
 
-  const flightThresh = 22;
-  let bestStart = -1, bestEnd = -1, curStart = -1;
-  for (let i = 0; i < series.length; i++) {
-    if (series[i].fz < flightThresh) {
-      if (curStart === -1) curStart = i;
-      if (bestStart === -1 || (i - curStart) > (bestEnd - bestStart)) {
-        bestStart = curStart;
-        bestEnd = i;
-      }
-    } else {
-      curStart = -1;
-    }
+  // Estimate unloaded baseline in case of minor zero-offset drift, then locate true takeoff -> landing window
+  let minRoll = Infinity;
+  for (let i = 0; i <= series.length - 12; i += 3) {
+    let s = 0;
+    for (let k = 0; k < 12; k++) s += series[i + k].fz;
+    const m = s / 12;
+    if (m < minRoll) minRoll = m;
   }
-  if (bestStart === -1 || bestEnd - bestStart < 15) {
-    bestStart = Math.floor(series.length * 0.5);
-    bestEnd = Math.min(series.length - 2, bestStart + 40);
-  }
+  const dynamicFlightThresh = Math.max(22, (Number.isFinite(minRoll) && minRoll > 0 && minRoll < 65 ? minRoll : 0) + 20);
+  const validWin = findValidJumpFlightWindow(series, { flightThresh: dynamicFlightThresh });
 
-  const toIdx = bestStart;
-  const landIdx = Math.min(series.length - 1, bestEnd + 1);
+  let toIdx, landIdx;
+  if (validWin) {
+    toIdx = validWin.toIdx;
+    landIdx = validWin.landIdx;
+  } else {
+    toIdx = Math.floor(series.length * 0.5);
+    landIdx = Math.min(series.length - 1, toIdx + 40);
+  }
   const tTakeoff = series[toIdx].t;
   const tLanding = series[landIdx].t;
   const tFlight = Math.max(0, tLanding - tTakeoff);
@@ -557,8 +606,24 @@ export function analyzeDjSeries(series, {
 } = {}) {
   if (!series || series.length < 40) return null;
 
-  const contactThresh = 25;
-  const icIdx = series.findIndex((p, idx) => idx > 3 && p.fz > contactThresh && series[Math.min(series.length - 1, idx + 4)].fz > 60);
+  // Measure unloaded plate zero level prior to box drop impact (> 150 N) so minor zero-offset drift (~25-35 N) never triggers false IC at t=0.04s!
+  const firstImpactIdx = series.findIndex((p, idx) => idx > 3 && p.fz > 150);
+  let unloadedBase = 0;
+  if (firstImpactIdx > 8) {
+    const preSlice = [];
+    for (let k = Math.max(0, firstImpactIdx - 50); k < Math.max(4, firstImpactIdx - 4); k++) {
+      preSlice.push(series[k].fz);
+    }
+    if (preSlice.length) {
+      preSlice.sort((a, b) => a - b);
+      unloadedBase = preSlice[Math.floor(preSlice.length / 2)];
+    }
+  }
+  const contactThresh = Math.max(25, unloadedBase + 22);
+
+  const icIdx = series.findIndex(
+    (p, idx) => idx > 3 && p.fz > contactThresh && series[Math.min(series.length - 1, idx + 4)].fz > contactThresh + 60
+  );
   if (icIdx === -1) return analyzeCmjSeries(series, { heightMode, acp2Summary });
 
   let toIdx = -1;
@@ -571,8 +636,8 @@ export function analyzeDjSeries(series, {
   if (toIdx === -1) toIdx = Math.min(series.length - 10, icIdx + 50);
 
   let landIdx = series.length - 1;
-  for (let i = toIdx + 10; i < series.length; i++) {
-    if (series[i].fz > contactThresh) {
+  for (let i = toIdx + 8; i < series.length; i++) {
+    if (series[i].fz > contactThresh && series[Math.min(series.length - 1, i + 3)].fz > contactThresh + 60) {
       landIdx = i;
       break;
     }
