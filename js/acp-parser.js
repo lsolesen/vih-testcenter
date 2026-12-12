@@ -180,7 +180,14 @@ export function analyzeImtpSeries(series, {
   if (!series || series.length < 20) return null;
   const bwN = (Number(bodyMassKg) || 0) * G;
 
-  const quietCount = Math.min(70, Math.floor(series.length * 0.15));
+  const maxQuiet = Math.max(6, Math.min(70, Math.floor(series.length * 0.15)));
+  const seedLen = Math.max(5, Math.min(15, Math.floor(series.length * 0.03)));
+  const seedVals = series.slice(0, seedLen).map((p) => p.fz).sort((a, b) => a - b);
+  const seedMed = seedVals[Math.floor(seedVals.length / 2)] ?? series[0].fz;
+  let quietCount = seedLen;
+  while (quietCount < maxQuiet && Math.abs(series[quietCount].fz - seedMed) <= 45) {
+    quietCount++;
+  }
   let baseSum = 0;
   for (let i = 0; i < quietCount; i++) baseSum += series[i].fz;
   const baselineN = baseSum / Math.max(1, quietCount);
@@ -241,10 +248,37 @@ export function analyzeImtpSeries(series, {
   const imp200 = calcNetImpulse(0.200);
   const imp250 = calcNetImpulse(0.250);
 
+  // Detektér evt. nedadgående bevægelse (countermovement / vægtaflastnings-dyk under hvile-baseline lige før t0)
+  let prePullDipN = 0;
+  let prePullDipSec = null;
+  if (onsetSec > 0.08) {
+    const preWin = series.filter((p) => p.t >= Math.max(0.03, onsetSec - 0.50) && p.t <= onsetSec + 0.01);
+    if (preWin.length >= 3) {
+      let minPt = preWin[0];
+      for (const p of preWin) {
+        if (p.fz < minPt.fz) minPt = p;
+      }
+      const beforeMin = series.filter((p) => p.t >= Math.max(0, minPt.t - 0.35) && p.t <= Math.max(0.02, minPt.t - 0.08));
+      const localBaseN = beforeMin.length >= 3
+        ? beforeMin.reduce((acc, p) => acc + p.fz, 0) / beforeMin.length
+        : baselineN;
+      const dipFromBase = baselineN - minPt.fz;
+      const dipFromLocal = localBaseN - minPt.fz;
+      const effDip = Math.max(dipFromBase, dipFromLocal);
+      if (effDip > 0) {
+        prePullDipN = +effDip.toFixed(1);
+        prePullDipSec = +minPt.t.toFixed(3);
+      }
+    }
+  }
+
   return {
     kind: "imtp",
     markers: {
       baselineN: +baselineN.toFixed(1),
+      baselineSdN: +sdN.toFixed(1),
+      prePullDipN,
+      prePullDipSec,
       onsetSec: +onsetSec.toFixed(3),
       t100Sec: +(onsetSec + 0.100).toFixed(3),
       t200Sec: +(onsetSec + 0.200).toFixed(3),
@@ -553,7 +587,8 @@ export function analyzeSjSeries(series, {
   for (let i = Math.max(0, onsetIdx - 40); i <= onsetIdx; i++) {
     if (series[i].fz < minPreF) minPreF = series[i].fz;
   }
-  const hadDipWarning = (bwForceN - minPreF) > Math.max(35, bwForceN * 0.06);
+  const sjDipN = Math.max(0, +(bwForceN - minPreF).toFixed(1));
+  const hadDipWarning = sjDipN > Math.max(35, bwForceN * 0.06);
 
   let peakPosPIdx = onsetIdx, peakVelTo = 0;
   for (let i = onsetIdx; i <= toIdx; i++) {
@@ -586,6 +621,7 @@ export function analyzeSjSeries(series, {
       peakPosPowerSec: +series[peakPosPIdx].t.toFixed(3),
       peakPosPowerW: Math.round(pwrArr[peakPosPIdx]),
       hadDipWarning,
+      sjDipN,
       hFlightCm,
       hImpulseCm
     },

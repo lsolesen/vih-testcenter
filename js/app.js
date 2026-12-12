@@ -18,6 +18,7 @@ import {
   teamCategoryToDefaultAthleteCategory,
   parseAthleteTags,
   recomputeTestSessionMetrics,
+  evaluateAthleteQcAnomalies,
   upsertPlannedRoundOnTeam,
   syncTeamPlannedRoundsForAllTags,
   uid
@@ -290,12 +291,21 @@ function renderTestTabs(athlete, activeTest) {
 
   const listEl = document.getElementById("testTabsList");
   const tests = athlete.tests || [];
-  listEl.innerHTML = tests.map((t) => `
-    <div class="tab-pill ${t.id === activeTest?.id ? "active" : ""} ${t.invalidTest ? "is-invalid-test" : ""}" data-tabtid="${esc(t.id)}">
-      <span class="pill-select">${esc(t.name)}${t.roundLabel ? ` (${esc(t.roundLabel)})` : ""}</span>
-      <button type="button" class="pill-del" data-deltid="${esc(t.id)}" title="Flyt testrunde til papirkurv">×</button>
-    </div>
-  `).join("");
+  const qcMap = new Map(evaluateAthleteQcAnomalies(athlete, state.labSettings).map((item) => [item.test.id, item]));
+  listEl.innerHTML = tests.map((t) => {
+    const qcItem = !t.invalidTest ? qcMap.get(t.id) : null;
+    const qcOpen = qcItem && !t.qcApproved;
+    const qcTip = qcOpen ? qcItem.flags.map((f) => f.text).join(" | ") : (qcItem && t.qcApproved ? "QC-advarsel gennemset & godkendt" : "");
+    const qcBadgeHtml = qcOpen
+      ? `<span title="${esc(qcTip)}" style="margin-left:4px;font-size:10.5px;">${qcItem.hasCritical ? "🔴" : "🟡"}</span>`
+      : "";
+    return `
+      <div class="tab-pill ${t.id === activeTest?.id ? "active" : ""} ${t.invalidTest ? "is-invalid-test" : ""}" data-tabtid="${esc(t.id)}" ${qcTip ? `title="${esc(qcTip)}"` : ""}>
+        <span class="pill-select">${esc(t.name)}${t.roundLabel ? ` (${esc(t.roundLabel)})` : ""}${qcBadgeHtml}</span>
+        <button type="button" class="pill-del" data-deltid="${esc(t.id)}" title="Flyt testrunde til papirkurv">×</button>
+      </div>
+    `;
+  }).join("");
 
   listEl.querySelectorAll("[data-tabtid]").forEach((pill) => {
     pill.onclick = (e) => {
@@ -338,8 +348,24 @@ function renderTestTabs(athlete, activeTest) {
     renderApp();
   };
 
+  const activeQc = activeTest && !activeTest.invalidTest && !activeTest.qcApproved ? qcMap.get(activeTest.id) : null;
+  const curveModSet = new Set(["imtp", "cmj_force", "dj_force", "sj_force", "abalakov_force"]);
+  const curveQcFlags = activeQc ? activeQc.flags.filter((f) => (f.modIds || []).some((id) => curveModSet.has(id))) : [];
   document.querySelectorAll("#subNavBar .sub-nav-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.subtab === activeSubTab);
+    if (btn.dataset.subtab === "analysis") {
+      const oldDot = btn.querySelector(".snav-qc-dot");
+      if (oldDot) oldDot.remove();
+      if (curveQcFlags.length) {
+        const isCrit = curveQcFlags.some((f) => f.severity === "critical");
+        const dot = document.createElement("span");
+        dot.className = "snav-qc-dot";
+        dot.style.cssText = "margin-left:4px;font-size:11px;";
+        dot.textContent = isCrit ? "🔴" : "🟡";
+        dot.title = curveQcFlags.map((f) => f.text).join(" | ");
+        btn.appendChild(dot);
+      }
+    }
   });
   document.querySelectorAll("#workspaceMain .sub-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `subtab-${activeSubTab}`);
@@ -396,6 +422,16 @@ export function renderApp() {
         const t = (a?.tests || []).find((x) => x.id === tstId);
         if (!a || !t) return;
         t.invalidTest = !t.invalidTest;
+        if (t.invalidTest) t.qcApproved = false;
+        t.updatedAt = Date.now();
+        a.updatedAt = Date.now();
+        persistAndSync({ athlete: a, rerender: true });
+      },
+      onToggleApproveQcTest: (athId, tstId) => {
+        const a = (state.athletes || []).find((x) => x.id === athId);
+        const t = (a?.tests || []).find((x) => x.id === tstId);
+        if (!a || !t) return;
+        t.qcApproved = !t.qcApproved;
         t.updatedAt = Date.now();
         a.updatedAt = Date.now();
         persistAndSync({ athlete: a, rerender: true });

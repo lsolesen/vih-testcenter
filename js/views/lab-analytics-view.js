@@ -2,7 +2,7 @@
 // 1. Hold- & Disciplin-sammenligning (Test A vs. Test B, Gennemsnit ± SD, Median, Parret Fremgang & Effektstørrelse Cohen's d, Spaghetti-udviklingskurve, Absolut & Relativt Podium + Komplet Sammenlignings-Matrix med CSV/Excel-eksport!)
 // 2. Tværgående Ranglister & Interaktivt Scatterplot (med disciplin- og holdfilter!)
 // 3. "🔬 Udstyr" (Udstyr, Tester-overblik & Outlier-kvalitetstjek)
-import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=43";
+import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=43";
 import {
   renderScatterPlotSvg,
   renderTeamTrajectorySvg,
@@ -41,6 +41,7 @@ let matrixSortAsc = true;
 let scatterXKey = "weightKg";
 let scatterYKey = "cmj_mat_height";
 let activeOutlierFlag = "all";
+let showQcResolved = false;
 let distRefMode = "database"; // "database" | "official"
 
 // Officielle / anerkendte referenceniveauer for unge idrætsudøvere (efterskole / ungdomselite, opdelt på køn)
@@ -233,6 +234,7 @@ export function renderLabAnalyticsView({
   state,
   onSelectAthleteTest,
   onToggleInvalidTest,
+  onToggleApproveQcTest,
   onClosePage
 }) {
   if (!container) return;
@@ -299,18 +301,10 @@ export function renderLabAnalyticsView({
 
     filteredAthletes.push(ath);
 
-    for (const t of ath.tests || []) {
-      const m = t.metrics || {};
-      const flags = [];
-      if (m.cmj_fp_height > 75 || (m.cmj_fp_height > 0 && m.cmj_fp_height < 10)) flags.push({ type: "cmj", text: `Usædvanlig CMJ Kraftplatform (${m.cmj_fp_height} cm)` });
-      if (m.cmj_mat_height > 75 || (m.cmj_mat_height > 0 && m.cmj_mat_height < 10)) flags.push({ type: "cmj", text: `Usædvanlig CMJ Springmåtte (${m.cmj_mat_height} cm)` });
-      if (m.imtp_max_force_n > 5000 || (m.imtp_max_force_n > 0 && m.imtp_max_force_n < 450)) flags.push({ type: "imtp", text: `Usædvanlig IMTP (${m.imtp_max_force_n} N)` });
-      if (m.dj_contact_time > 0.55 || (m.dj_contact_time > 0 && m.dj_contact_time < 0.11)) flags.push({ type: "dj", text: `DJ kontakttid uden for normal (${m.dj_contact_time} s)` });
-      if (m.sprint_5m > 1.6 || (m.sprint_5m > 0 && m.sprint_5m < 0.62)) flags.push({ type: "sprint", text: `Usædvanlig 5m tid (${m.sprint_5m} s)` });
-      if (m.agility_asym_pct > 10) flags.push({ type: "asym", text: `Høj Arrow H/V asymmetri (${m.agility_asym_pct} %)` });
-      if (m.ag5105_asym_pct > 10) flags.push({ type: "asym", text: `Høj 5-10-5 H/V asymmetri (${m.ag5105_asym_pct} %)` });
+    const athQcItems = evaluateAthleteQcAnomalies(ath, teams);
+    for (const item of athQcItems) outlierList.push(item);
 
-      if (flags.length) outlierList.push({ ath, test: t, flags });
+    for (const t of ath.tests || []) {
       if (!t.invalidTest) records.push({ ath, test: t });
     }
   }
@@ -789,7 +783,46 @@ export function renderLabAnalyticsView({
     ? (getDisciplineById(filterDisciplineId, state.labSettings)?.name || "Disciplin")
     : "Alle hold & discipliner";
 
-  const rerenderSelf = () => renderLabAnalyticsView({ container, state, onSelectAthleteTest, onToggleInvalidTest, onClosePage });
+  const qcUnresolvedList = outlierList.filter((o) => !o.test.invalidTest && !o.test.qcApproved);
+  const qcResolvedCount = outlierList.length - qcUnresolvedList.length;
+  const qcBasePool = showQcResolved ? outlierList : qcUnresolvedList;
+  const qcSortedPool = [...qcBasePool].sort((a, b) => {
+    const aRes = a.test.invalidTest || a.test.qcApproved ? 1 : 0;
+    const bRes = b.test.invalidTest || b.test.qcApproved ? 1 : 0;
+    if (aRes !== bRes) return aRes - bRes;
+    if (a.hasCritical !== b.hasCritical) return a.hasCritical ? -1 : 1;
+    const gtCmp = String(a.ath.profile?.groupTag || "").localeCompare(String(b.ath.profile?.groupTag || ""), "da");
+    if (gtCmp !== 0) return gtCmp;
+    return String(a.ath.profile?.name || "").localeCompare(String(b.ath.profile?.name || ""), "da");
+  });
+
+  const countQcForPill = (pillId) => {
+    if (pillId === "all") return qcBasePool.length;
+    if (pillId === "critical") return qcBasePool.filter((o) => o.hasCritical).length;
+    return qcBasePool.filter((o) => o.flags.some((f) => f.type === pillId)).length;
+  };
+
+  const qcFilterPills = [
+    { id: "all", label: "Alle" },
+    { id: "critical", label: "🔴 Kritiske" },
+    { id: "spread", label: "Spredning" },
+    { id: "bio", label: "Højde / Vægt" },
+    { id: "sprint", label: "Sprint" },
+    { id: "cmj", label: "CMJ & Hop" },
+    { id: "imtp", label: "IMTP" },
+    { id: "dj", label: "Drop Jump" },
+    { id: "agility", label: "Agility" },
+    { id: "yoyo", label: "Yo-Yo" },
+    { id: "asym", label: "Asymmetri" }
+  ].map((p) => ({ ...p, cnt: countQcForPill(p.id) }));
+
+  const qcVisibleItems = qcSortedPool.filter((o) => {
+    if (activeOutlierFlag === "all") return true;
+    if (activeOutlierFlag === "critical") return o.hasCritical;
+    return o.flags.some((f) => f.type === activeOutlierFlag);
+  });
+
+  const rerenderSelf = () => renderLabAnalyticsView({ container, state, onSelectAthleteTest, onToggleInvalidTest, onToggleApproveQcTest, onClosePage });
 
   container.innerHTML = `
     <!-- Sticky Unified Filter Deck (with Discipline + Hold/Årgang + Køn + Søg) -->
@@ -1419,41 +1452,62 @@ export function renderLabAnalyticsView({
       </div>
 
       <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>⚠️ Outlier- &amp; Kvalitetstjek (${outlierList.length} fund)</h2>
-            <p class="card-sub">Automatisk tjek for ekstreme målinger, tastefejl eller høj asymmetri. Du kan markere fejlbehæftede tests som <code>🚫 Dårlig test</code> direkte herfra.</p>
+        <div class="card-header" style="flex-direction:column;align-items:stretch;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h2>⚠️ Outlier- &amp; Kvalitetstjek (${qcUnresolvedList.length} åbne${qcResolvedCount > 0 ? ` · ${qcResolvedCount} håndterede` : ""})</h2>
+              <p class="card-sub">5-lags tjek for forsøgsspredning (stikkere ml. hop/løb), byttede felter, forkert sprint-distance (f.eks. 20m i 30m), mellemtidsfejl, kraftplatform-artefakter, protokol-forvekslinger og udøverens historik.</p>
+            </div>
+            ${qcResolvedCount > 0 ? `
+              <label class="hub-arch-chk" style="margin:0;white-space:nowrap;">
+                <input type="checkbox" id="qcShowResolvedChk" ${showQcResolved ? "checked" : ""} />
+                <span>Vis godkendte / dårlige tests (${qcResolvedCount})</span>
+              </label>
+            ` : ""}
           </div>
           <div class="outlier-pill-filter-bar">
-            ${[
-              { id: "all", label: "Alle" },
-              { id: "cmj", label: "CMJ" },
-              { id: "imtp", label: "IMTP" },
-              { id: "dj", label: "Drop Jump" },
-              { id: "sprint", label: "Sprint" },
-              { id: "asym", label: "Asymmetri" }
-            ].map((p) => `
-              <button type="button" class="outlier-flag-pill ${activeOutlierFlag === p.id ? "active" : ""}" data-oflag="${p.id}">${esc(p.label)}</button>
+            ${qcFilterPills.map((p) => `
+              <button type="button" class="outlier-flag-pill ${activeOutlierFlag === p.id ? "active" : ""} ${p.cnt === 0 && p.id !== "all" ? "is-muted" : ""}" data-oflag="${p.id}">
+                <span>${esc(p.label)}</span>
+                <span class="ofp-cnt">${p.cnt}</span>
+              </button>
             `).join("")}
           </div>
         </div>
         <div class="card-body">
-          ${outlierList.filter((o) => activeOutlierFlag === "all" || o.flags.some((f) => f.type === activeOutlierFlag)).map((o) => `
-            <div class="user-list-item mb-8 ${o.test.invalidTest ? "is-archived-row" : ""}">
-              <div>
-                <strong>${esc(o.ath.profile?.name)}</strong> · <span class="mono">${esc(o.test.date)}</span> (${esc(o.test.name)})
-                <div class="mt-4" style="display:flex;gap:6px;flex-wrap:wrap;">
-                  ${o.flags.map((fl) => `<span class="badge badge-warning">${esc(fl.text)}</span>`).join("")}
+          ${qcVisibleItems.map((o) => {
+            const isBad = !!o.test.invalidTest;
+            const isOk = !!o.test.qcApproved && !isBad;
+            const gt = o.ath.profile?.groupTag || (o.ath.profile?.tags || [])[0] || "";
+            const rLbl = o.test.roundLabel || o.test.name || "Test";
+            return `
+              <div class="user-list-item mb-8 ${isBad || isOk ? "is-archived-row" : ""}" style="${o.hasCritical && !isBad && !isOk ? "border-left:4px solid #dc2626;" : ""}">
+                <div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <strong>${esc(o.ath.profile?.name)}</strong>
+                    ${gt ? `<span class="badge badge-tag-pill" style="cursor:default;">${esc(gt)}</span>` : ""}
+                    <span class="mono" style="font-size:12px;color:var(--text-secondary);">${esc(o.test.date)} (${esc(rLbl)})</span>
+                    ${isBad ? `<span class="badge badge-error">🚫 Markeret dårlig test</span>` : ""}
+                    ${isOk ? `<span class="badge badge-success">✓ Godkendt i QC</span>` : ""}
+                  </div>
+                  <div class="mt-4" style="display:flex;gap:6px;flex-wrap:wrap;">
+                    ${o.flags.map((fl) => `<span class="badge ${fl.severity === "critical" ? "badge-error" : "badge-warning"}">${fl.severity === "critical" ? "🔴 " : "🟡 "}${esc(fl.text)}</span>`).join("")}
+                  </div>
+                </div>
+                <div class="btn-group" style="flex-shrink:0;">
+                  <button type="button" class="btn btn-secondary btn-xs" data-jump-ath="${esc(o.ath.id)}" data-jump-tst="${esc(o.test.id)}">Åbn test</button>
+                  ${!isBad ? `
+                    <button type="button" class="btn ${isOk ? "btn-ghost" : "btn-secondary"} btn-xs" data-tog-ok-ath="${esc(o.ath.id)}" data-tog-ok-tst="${esc(o.test.id)}" title="Markér målingen som gennemset og reel, så den skjules fra advarselslisten">
+                      ${isOk ? "↩ Fortryd godkend" : "✓ Godkend"}
+                    </button>
+                  ` : ""}
+                  <button type="button" class="btn ${isBad ? "btn-primary" : "btn-danger"} btn-xs" data-tog-bad-ath="${esc(o.ath.id)}" data-tog-bad-tst="${esc(o.test.id)}">
+                    ${isBad ? "✓ Gendan test" : "🚫 Dårlig test"}
+                  </button>
                 </div>
               </div>
-              <div class="btn-group">
-                <button type="button" class="btn btn-secondary btn-xs" data-jump-ath="${esc(o.ath.id)}" data-jump-tst="${esc(o.test.id)}">Åbn test</button>
-                <button type="button" class="btn ${o.test.invalidTest ? "btn-primary" : "btn-danger"} btn-xs" data-tog-bad-ath="${esc(o.ath.id)}" data-tog-bad-tst="${esc(o.test.id)}">
-                  ${o.test.invalidTest ? "✓ Gendan test" : "🚫 Dårlig test"}
-                </button>
-              </div>
-            </div>
-          `).join("") || `<p class="help-text">Ingen outliers fundet med de nuværende filtre.</p>`}
+            `;
+          }).join("") || `<p class="help-text">Ingen åbne afvigelser fundet med de nuværende filtre.</p>`}
         </div>
       </div>
     `}
@@ -1660,8 +1714,21 @@ export function renderLabAnalyticsView({
     el.onclick = () => onSelectAthleteTest && onSelectAthleteTest(el.dataset.jumpAth, el.dataset.jumpTst || null);
   });
 
+  const qcResChk = container.querySelector("#qcShowResolvedChk");
+  if (qcResChk) {
+    qcResChk.onchange = () => { showQcResolved = qcResChk.checked; rerenderSelf(); };
+  }
+
   container.querySelectorAll("[data-oflag]").forEach((btn) => {
     btn.onclick = () => { activeOutlierFlag = btn.dataset.oflag; rerenderSelf(); };
+  });
+
+  container.querySelectorAll("[data-tog-ok-ath]").forEach((btn) => {
+    btn.onclick = () => {
+      if (onToggleApproveQcTest) {
+        onToggleApproveQcTest(btn.dataset.togOkAth, btn.dataset.togOkTst);
+      }
+    };
   });
 
   container.querySelectorAll("[data-tog-bad-ath]").forEach((btn) => {

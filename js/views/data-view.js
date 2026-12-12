@@ -7,6 +7,8 @@ import {
   getModuleEquipment,
   getKnownEquipmentForModule,
   recomputeTestSessionMetrics,
+  getTestQcEntry,
+  evaluateTrialSpreadOutliers,
   JUMP_REACH_OPTIONS,
   makeJumpReachVariantKey,
   describeJumpReachVariantKey,
@@ -113,6 +115,14 @@ export function renderDataView({
   const completedCount = activeModIds.filter((id) => isModuleCompleted(test, getModuleById(id, state.labSettings))).length;
   const remainingCount = Math.max(0, activeModIds.length - completedCount);
 
+  const qcEntry = !test.invalidTest ? getTestQcEntry(athlete, test.id, state.labSettings) : null;
+  const qcCurveModId = qcEntry
+    ? ["imtp", "cmj_force", "dj_force", "sj_force", "abalakov_force"].find((cid) =>
+        qcEntry.flags.some((fl) => (fl.modIds || []).includes(cid)) &&
+        (test.trialsByModule?.[cid]?.trials?.length || 0) > 0
+      ) || null
+    : null;
+
   // Helper: Coupled Multi-Gate Sprint Runs Table (Løb #1, Løb #2 -> 5m | 10m | 20m/30m | Max km/t)
   const renderCoupledSprintRunsTable = (mod, editableFields) => {
     test.coupledTrials = test.coupledTrials || {};
@@ -129,6 +139,19 @@ export function renderDataView({
     }
     const bestRunIdx = test._bestCoupledRunIdx?.[mod.id] ?? -1;
     const cMode = test.coupledTrialModes?.[mod.id] || "best_run";
+    const colOutliersByKey = new Map();
+    if (!test.invalidTest && !test.qcApproved) {
+      for (const f of editableFields) {
+        const { outlierMap } = evaluateTrialSpreadOutliers(runs.map((r) => r?.[f.key]), {
+          dir: f.dir || "lower",
+          unit: f.unit || "s",
+          dec: f.dec ?? 2,
+          mode: "best",
+          label: f.label
+        });
+        colOutliersByKey.set(f.key, outlierMap);
+      }
+    }
 
     return `
       <div class="scalar-field-block">
@@ -152,26 +175,38 @@ export function renderDataView({
             <tbody>
               ${runs.map((rObj, rIdx) => {
                 const isBest = rIdx === bestRunIdx;
+                const rowOutliers = editableFields.map((f) => colOutliersByKey.get(f.key)?.get(rIdx)).filter(Boolean);
+                const rowCrit = rowOutliers.some((o) => o.severity === "critical");
+                const rowTip = rowOutliers.map((o) => o.reason).join(" | ");
                 return `
-                  <tr class="${isBest ? "is-best-run" : ""}">
+                  <tr class="${isBest ? "is-best-run" : ""}" ${rowTip ? `title="${esc(rowTip)}"` : ""}>
                     <td>
                       <strong style="color:${isBest ? "#15803d" : "#1e293b"};">Løb #${rIdx + 1}</strong>
                       ${isBest ? `<span class="badge badge-success" style="margin-left:4px;">★ Bedst</span>` : ""}
+                      ${rowOutliers.length ? `<span title="${esc(rowTip)}" style="margin-left:3px;font-size:11px;">${rowCrit ? "🔴" : "🟡"}</span>` : ""}
                     </td>
-                    ${editableFields.map((f) => `
-                      <td>
-                        <input
-                          type="number"
-                          step="any"
-                          class="coupled-run-inp"
-                          data-cmod="${esc(mod.id)}"
-                          data-crun="${rIdx}"
-                          data-cfkey="${esc(f.key)}"
-                          value="${esc(rObj?.[f.key] ?? "")}"
-                          placeholder="${esc(f.unit || "–")}"
-                        />
-                      </td>
-                    `).join("")}
+                    ${editableFields.map((f) => {
+                      const cellOut = colOutliersByKey.get(f.key)?.get(rIdx);
+                      const cellStyle = cellOut
+                        ? (cellOut.severity === "critical" ? "border-color:#dc2626;background:#fef2f2;" : "border-color:#d97706;background:#fffbeb;")
+                        : "";
+                      return `
+                        <td>
+                          <input
+                            type="number"
+                            step="any"
+                            class="coupled-run-inp"
+                            style="${cellStyle}"
+                            ${cellOut ? `title="${esc(cellOut.reason)}"` : ""}
+                            data-cmod="${esc(mod.id)}"
+                            data-crun="${rIdx}"
+                            data-cfkey="${esc(f.key)}"
+                            value="${esc(rObj?.[f.key] ?? "")}"
+                            placeholder="${esc(f.unit || "–")}"
+                          />
+                        </td>
+                      `;
+                    }).join("")}
                     <td style="text-align:right;">
                       ${runs.length > 1 ? `<button type="button" class="btn btn-ghost btn-xs del-coupled-run-btn" data-modid="${esc(mod.id)}" data-ridx="${rIdx}" title="Fjern dette løb">×</button>` : ""}
                     </td>
@@ -199,6 +234,15 @@ export function renderDataView({
       ? (f.dir === "lower" ? Math.min(...validNums) : Math.max(...validNums))
       : null;
     const mode = test.scalarTrialModes?.[f.key] || "best";
+    const { outlierMap: scalarOutlierMap } = (!test.invalidTest && !test.qcApproved)
+      ? evaluateTrialSpreadOutliers(trialsArr, {
+          dir: f.dir || "higher",
+          unit: f.unit || "cm",
+          dec: f.dec ?? 1,
+          mode,
+          label: mod?.shortName || f.label
+        })
+      : { outlierMap: new Map() };
 
     return `
       <div class="scalar-field-block">
@@ -218,9 +262,13 @@ export function renderDataView({
           ${trialsArr.map((tv, idx) => {
             const n = tv === "" || tv === null || tv === undefined ? NaN : Number(String(tv).replace(",", "."));
             const isBest = bestVal !== null && Number.isFinite(n) && Math.abs(n - bestVal) < 1e-6;
+            const outInfo = scalarOutlierMap.get(idx);
+            const outStyle = outInfo
+              ? (outInfo.severity === "critical" ? "border-color:#dc2626;background:#fef2f2;" : "border-color:#d97706;background:#fffbeb;")
+              : "";
             return `
-              <div class="scalar-trial-box ${isBest ? "is-best-trial" : ""}">
-                <span class="scalar-trial-tag">#${idx + 1}</span>
+              <div class="scalar-trial-box ${isBest ? "is-best-trial" : ""}" style="${outStyle}" ${outInfo ? `title="${esc(outInfo.reason)}"` : ""}>
+                <span class="scalar-trial-tag">#${idx + 1}${outInfo ? (outInfo.severity === "critical" ? " 🔴" : " 🟡") : ""}</span>
                 <input
                   type="number"
                   step="any"
@@ -336,6 +384,34 @@ export function renderDataView({
         </label>
       </div>
     </div>
+
+    ${qcEntry && !test.qcApproved ? `
+      <div class="card mb-12" style="border-color:${qcEntry.hasCritical ? "#fca5a5" : "#fcd34d"};background:${qcEntry.hasCritical ? "#fef2f2" : "#fffbeb"};">
+        <div class="card-body" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+          <div style="flex:1 1 320px;">
+            <div style="font-size:12.8px;font-weight:800;color:${qcEntry.hasCritical ? "#991b1b" : "#92400e"};margin-bottom:6px;">
+              ${qcEntry.hasCritical ? "🔴 Kvalitetstjek: Kritisk afvigelse fundet på denne testrunde" : "🟡 Kvalitetstjek: Mulig afvigelse på denne testrunde"}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${qcEntry.flags.map((fl) => `<span class="badge ${fl.severity === "critical" ? "badge-error" : "badge-warning"}">${fl.severity === "critical" ? "🔴 " : "🟡 "}${esc(fl.text)}</span>`).join("")}
+            </div>
+          </div>
+          <div class="btn-group" style="flex-shrink:0;align-self:center;">
+            ${qcCurveModId ? `
+              <button type="button" class="btn btn-primary btn-xs jump-analysis-btn" data-modid="${esc(qcCurveModId)}">📈 Tjek i Kraft-analyse</button>
+            ` : ""}
+            <button type="button" id="dtToggleQcApproveBtn" class="btn btn-secondary btn-xs" title="Markér målingerne på denne runde som gennemset og reelle">✓ Godkend måling</button>
+          </div>
+        </div>
+      </div>
+    ` : qcEntry && test.qcApproved ? `
+      <div class="card mb-12" style="border-color:#bbf7d0;background:#f0fdf4;">
+        <div class="card-body" style="padding:7px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span style="font-size:12px;font-weight:700;color:#166534;">✓ Kvalitetstjek: ${qcEntry.flags.length} afvigelse${qcEntry.flags.length === 1 ? "" : "r"} på denne testrunde er gennemset og godkendt.</span>
+          <button type="button" id="dtToggleQcApproveBtn" class="btn btn-ghost btn-xs">↩ Vis advarsler igen</button>
+        </div>
+      </div>
+    ` : ""}
 
     ${acpUploadErrorMsg ? `
       <div class="acp-format-error-banner mb-12">
@@ -460,9 +536,13 @@ export function renderDataView({
         const selMode = modTrialsObj.selectionMode || "best";
         const editableFields = (mod.fields || []).filter((f) => f.editable && !f.derived);
         const derivedFields = (mod.fields || []).filter((f) => f.derived);
+        const modQcFlags = (!test.invalidTest && !test.qcApproved && qcEntry)
+          ? qcEntry.flags.filter((fl) => (fl.modIds || []).includes(mod.id))
+          : [];
+        const modHasCrit = modQcFlags.some((fl) => fl.severity === "critical");
 
         return `
-          <details class="test-module-card test-module-details is-fullwidth cat-${esc(mod.category || "custom")} ${isDone ? "is-done-card" : ""}" data-module-card="${esc(mod.id)}" data-dndid="${esc(mod.id)}" ${!isCollapsed ? "open" : ""}>
+          <details class="test-module-card test-module-details is-fullwidth cat-${esc(mod.category || "custom")} ${isDone ? "is-done-card" : ""}" style="${modHasCrit ? "border-left:4px solid #dc2626;" : modQcFlags.length ? "border-left:4px solid #f59e0b;" : ""}" data-module-card="${esc(mod.id)}" data-dndid="${esc(mod.id)}" ${!isCollapsed ? "open" : ""}>
             <summary class="tmc-summary">
               <div class="tmc-left">
                 <span class="drag-grip" title="Træk for at ændre rækkefølgen af tests">⠿</span>
@@ -475,6 +555,11 @@ export function renderDataView({
                       ? `<span class="tmc-std-star" title="Standardtest for disciplinen" aria-label="Standardtest">★</span>`
                       : `<span class="tmc-extra-tag" title="Tilføjet ekstra test">Ekstra</span>`
                     }
+                    ${modQcFlags.length ? `
+                      <span class="badge ${modHasCrit ? "badge-error" : "badge-warning"}" style="font-size:10.5px;" title="${esc(modQcFlags.map((f) => f.text).join(" | "))}">
+                        ${modHasCrit ? "🔴" : "🟡"} ${modQcFlags.length === 1 ? esc(modQcFlags[0].text) : `${modQcFlags.length} afvigelser`}
+                      </span>
+                    ` : ""}
                   </div>
                   ${mod.subtitle ? `<span class="mod-sub-desc">${esc(mod.subtitle)}</span>` : ""}
                 </div>
@@ -508,6 +593,14 @@ export function renderDataView({
             </summary>
 
             <div class="tmc-body">
+                ${modQcFlags.length ? `
+                  <div style="margin-bottom:8px;padding:7px 10px;border-radius:8px;border:1px solid ${modHasCrit ? "#fca5a5" : "#fcd34d"};background:${modHasCrit ? "#fef2f2" : "#fffbeb"};display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11.8px;font-weight:700;color:${modHasCrit ? "#991b1b" : "#92400e"};">
+                      ${modQcFlags.map((fl) => `<span>${fl.severity === "critical" ? "🔴" : "🟡"} ${esc(fl.text)}</span>`).join(" · ")}
+                    </div>
+                    ${acpTrials.length ? `<button type="button" class="btn btn-secondary btn-xs jump-analysis-btn" data-modid="${esc(mod.id)}">📈 Åbn kurve &amp; t0</button>` : ""}
+                  </div>
+                ` : ""}
                 ${renderModuleEquipmentPicker(mod)}
 
                 <!-- CASE A: Jump & Reach Multi-Variant Card -->
@@ -613,20 +706,36 @@ export function renderDataView({
                     </div>
                   ` : ""}
 
-                  ${acpTrials.length ? `
+                  ${acpTrials.length ? (() => {
+                    const pField = mod.fields?.find((f) => f.key === mod.primaryMetric);
+                    const { outlierMap: acpOutMap } = (!test.invalidTest && !test.qcApproved && mod.primaryMetric)
+                      ? evaluateTrialSpreadOutliers(acpTrials.map((tr) => tr.metrics?.[mod.primaryMetric]), {
+                          dir: pField?.dir || "higher",
+                          unit: pField?.unit || "cm",
+                          dec: pField?.dec ?? (mod.primaryMetric.includes("force") ? 0 : 1),
+                          mode: selMode === "avg" ? "avg" : "best",
+                          label: mod.shortName || mod.name
+                        })
+                      : { outlierMap: new Map() };
+                    return `
                     <div class="trial-pills-bar">
                       ${acpTrials.map((tr, idx) => {
                         const pVal = tr.metrics?.[mod.primaryMetric];
-                        const pUnit = mod.fields?.find((f) => f.key === mod.primaryMetric)?.unit || "";
+                        const pUnit = pField?.unit || "";
                         const isBest = tr.id === bestId;
                         const isPicked = (selMode === "best" && isBest) || selMode === tr.id;
+                        const acpOut = acpOutMap.get(idx);
+                        const pillWarnStyle = acpOut
+                          ? (acpOut.severity === "critical" ? "border-color:#dc2626;" : "border-color:#d97706;")
+                          : "";
                         return `
-                          <span class="trial-pill ${isBest ? "is-best" : ""} ${isPicked ? "is-selected" : ""}" data-picktrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">
-                            <span>#${idx + 1}${isBest ? " ★" : ""}: ${pVal !== undefined ? `${fmtVal(pVal, mod.primaryMetric.includes("force") ? 0 : 1)} ${pUnit}` : esc(tr.label)}</span>
+                          <span class="trial-pill ${isBest ? "is-best" : ""} ${isPicked ? "is-selected" : ""}" style="${pillWarnStyle}" ${acpOut ? `title="${esc(acpOut.reason)}"` : ""} data-picktrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">
+                            <span>#${idx + 1}${isBest ? " ★" : ""}${acpOut ? (acpOut.severity === "critical" ? " 🔴" : " 🟡") : ""}: ${pVal !== undefined ? `${fmtVal(pVal, mod.primaryMetric.includes("force") ? 0 : 1)} ${pUnit}` : esc(tr.label)}</span>
                             <button type="button" class="tp-del" data-deltrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">✕</button>
                           </span>
                         `;
-                      }).join("")}
+                      }).join("")}`;
+                  })() + `
                       ${acpTrials.length >= 2 ? `
                         <button type="button" class="btn btn-xs ${selMode === "avg" ? "btn-primary" : "btn-ghost"} pick-avg-mode-btn" data-modid="${esc(mod.id)}">Gns.</button>
                         <button type="button" class="btn btn-xs ${selMode === "best" ? "btn-primary" : "btn-ghost"} pick-best-mode-btn" data-modid="${esc(mod.id)}">★ Bedste</button>
@@ -734,7 +843,18 @@ export function renderDataView({
     commit(false);
   };
   container.querySelector("#dtSexSel").onchange = (e) => { athlete.profile.sex = e.target.value; commit(true); };
-  container.querySelector("#dtInvalidChk").onchange = (e) => { test.invalidTest = e.target.checked; commit(true); };
+  container.querySelector("#dtInvalidChk").onchange = (e) => {
+    test.invalidTest = e.target.checked;
+    if (test.invalidTest) test.qcApproved = false;
+    commit(true);
+  };
+  const qcApprBtn = container.querySelector("#dtToggleQcApproveBtn");
+  if (qcApprBtn) {
+    qcApprBtn.onclick = () => {
+      test.qcApproved = !test.qcApproved;
+      commit(true);
+    };
+  }
   const dismAcpErr = container.querySelector("#dtDismissAcpErrBtn");
   if (dismAcpErr) dismAcpErr.onclick = () => { acpUploadErrorMsg = ""; renderDataView({ container, state, athlete, test, onMutate, onOpenIpadQr, onJumpToAnalysis }); };
   const unmarkBtn = container.querySelector("#unmarkInvalidBtn");
@@ -1194,9 +1314,22 @@ export function renderDataView({
   container.querySelectorAll("[data-deltrial]").forEach((delBtn) => {
     delBtn.onclick = (e) => {
       e.stopPropagation();
-      const obj = test.trialsByModule?.[delBtn.dataset.modid];
+      const modId = delBtn.dataset.modid;
+      const obj = test.trialsByModule?.[modId];
       if (!obj) return;
       obj.trials = (obj.trials || []).filter((t) => t.id !== delBtn.dataset.deltrial);
+      if (obj.selectionMode === delBtn.dataset.deltrial) obj.selectionMode = "best";
+      if (obj.trials.length === 0) {
+        const modDef = getModuleById(modId, state.labSettings);
+        for (const f of modDef?.fields || []) {
+          if (test.metrics && f.key in test.metrics) test.metrics[f.key] = null;
+        }
+        if (modId === "imtp" && test.metrics) {
+          ["imtp_imp_100", "imtp_imp_200", "imtp_imp_250"].forEach((k) => {
+            if (k in test.metrics) test.metrics[k] = null;
+          });
+        }
+      }
       commit(true);
     };
   });

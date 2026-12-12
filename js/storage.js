@@ -1,5 +1,5 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial } from "./acp-parser.js?v=43";
+import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=43";
 
 export const STORAGE_KEY = "force_lab_state_v1";
 
@@ -2062,4 +2062,574 @@ export function syncTeamPlannedRoundsForAllTags(ath, labSettings = null) {
     }
   }
   return changed;
+}
+
+
+// ==================== 5-LAGS KVALITETSTJEK & OUTLIER-DETEKTOR (QC) ====================
+function fmtQcDa(val, dec = 1) {
+  if (val === null || val === undefined || val === "" || !Number.isFinite(Number(val))) return "–";
+  return Number(val).toFixed(dec).replace(".", ",");
+}
+
+/**
+ * Evaluerer spredning på tværs af forsøg (Springmåtte, Jump & Reach, Sprint-løb, Agility, .acp-forsøg).
+ * Returnerer { outlierMap: Map<idx, { severity, reason }>, summaryFlag: { severity, text } | null }
+ */
+/**
+ * Måler nedadgående bevægelse (countermovement / vægtaflastnings-dyk i N under hvile-baseline) i de sidste 0,50 s før træk-start t0 på et IMTP-forsøg.
+ * Tærskel kalibreret på databasen: < 25 N er normal stå-ro (p75 = 25 N), >= 25 N er tydeligt dyk (🟡 advarsel), >= 75 N er kraftigt countermovement (🔴 kritisk).
+ */
+export function measureImtpTrialPrePullDip(tr) {
+  if (!tr) return { dipN: 0, dipSec: null, onsetSec: null };
+  if (typeof tr.markers?.prePullDipN === "number" && Number.isFinite(tr.markers.prePullDipN) && tr.customOnsetSec == null) {
+    return {
+      dipN: tr.markers.prePullDipN,
+      dipSec: tr.markers.prePullDipSec ?? null,
+      onsetSec: tr.markers.onsetSec ?? null
+    };
+  }
+  const rows = tr.rowsEncoded;
+  if (!Array.isArray(rows) || rows.length < 20) return { dipN: 0, dipSec: null, onsetSec: null };
+  const series = decodeCompactSeries(rows);
+  if (series.length < 20) return { dipN: 0, dipSec: null, onsetSec: null };
+
+  const maxQuiet = Math.max(6, Math.min(70, Math.floor(series.length * 0.15)));
+  const seedLen = Math.max(5, Math.min(15, Math.floor(series.length * 0.03)));
+  const seedVals = series.slice(0, seedLen).map((p) => p.fz).sort((a, b) => a - b);
+  const seedMed = seedVals[Math.floor(seedVals.length / 2)] ?? series[0].fz;
+  let quietCount = seedLen;
+  while (quietCount < maxQuiet && Math.abs(series[quietCount].fz - seedMed) <= 45) {
+    quietCount++;
+  }
+  let baseSum = 0;
+  for (let i = 0; i < quietCount; i++) baseSum += series[i].fz;
+  const baselineN = baseSum / Math.max(1, quietCount);
+  let varSum = 0;
+  for (let i = 0; i < quietCount; i++) varSum += (series[i].fz - baselineN) ** 2;
+  const sdN = Math.sqrt(varSum / Math.max(1, quietCount));
+
+  let onsetSec = typeof tr.customOnsetSec === "number" && Number.isFinite(tr.customOnsetSec)
+    ? tr.customOnsetSec
+    : (typeof tr.markers?.onsetSec === "number" && tr.markers.onsetSec > 0 ? tr.markers.onsetSec : null);
+
+  if (onsetSec === null) {
+    const thresh = baselineN + Math.max(22, 5 * sdN);
+    let firstCrossIdx = series.findIndex((pt, idx) => idx > 5 && pt.fz > thresh && series[Math.min(series.length - 1, idx + 8)].fz > thresh + 120);
+    if (firstCrossIdx === -1) firstCrossIdx = series.findIndex((pt) => pt.fz > thresh);
+    if (firstCrossIdx > 0) {
+      const fineThresh = baselineN + Math.max(7.5, 2.5 * sdN);
+      let k = firstCrossIdx;
+      while (k > 1 && series[k].fz > fineThresh) k--;
+      onsetSec = series[k].t;
+    } else {
+      onsetSec = series[0].t;
+    }
+  }
+
+  if (onsetSec <= 0.08) return { dipN: 0, dipSec: null, onsetSec };
+  const preWin = series.filter((p) => p.t >= Math.max(0.03, onsetSec - 0.50) && p.t <= onsetSec + 0.01);
+  if (preWin.length < 3) return { dipN: 0, dipSec: null, onsetSec };
+
+  let minPt = preWin[0];
+  for (const p of preWin) {
+    if (p.fz < minPt.fz) minPt = p;
+  }
+  const beforeMin = series.filter((p) => p.t >= Math.max(0, minPt.t - 0.35) && p.t <= Math.max(0.02, minPt.t - 0.08));
+  const localBaseN = beforeMin.length >= 3
+    ? beforeMin.reduce((acc, p) => acc + p.fz, 0) / beforeMin.length
+    : baselineN;
+  const effDip = Math.max(baselineN - minPt.fz, localBaseN - minPt.fz);
+  if (effDip <= 0) return { dipN: 0, dipSec: null, onsetSec };
+  return {
+    dipN: +effDip.toFixed(1),
+    dipSec: +minPt.t.toFixed(3),
+    onsetSec: +onsetSec.toFixed(3)
+  };
+}
+
+export function evaluateTrialSpreadOutliers(rawValues, {
+  dir = "higher",
+  unit = "cm",
+  dec = 1,
+  mode = "best",
+  label = "Måling",
+  pickedIdx = null
+} = {}) {
+  const outlierMap = new Map();
+  if (!Array.isArray(rawValues) || rawValues.length < 2) {
+    return { outlierMap, summaryFlag: null };
+  }
+
+  const parsed = rawValues
+    .map((raw, idx) => {
+      const n = raw === "" || raw === null || raw === undefined ? NaN : Number(String(raw).replace(",", "."));
+      return Number.isFinite(n) && n > 0 ? { idx, val: n } : null;
+    })
+    .filter(Boolean);
+
+  if (parsed.length < 2) {
+    return { outlierMap, summaryFlag: null };
+  }
+
+  // Sortér fra bedste til dårligste forsøg
+  const ordered = [...parsed].sort((a, b) => (dir === "lower" ? a.val - b.val : b.val - a.val));
+  const best = ordered[0];
+  const second = ordered[1];
+  const worst = ordered[ordered.length - 1];
+  const secondWorst = ordered[ordered.length - 2];
+  const uStr = unit && unit !== "ratio" ? ` ${unit}` : "";
+
+  let minPct = 22;
+  let critPct = 38;
+  let minAbs = 0;
+  let critAbs = Infinity;
+
+  if (unit === "cm") {
+    minPct = 20;
+    critPct = 35;
+    minAbs = 6.0;
+    critAbs = 11.0;
+  } else if (unit === "s") {
+    minPct = 12;
+    critPct = 20;
+    const refT = second.val;
+    if (refT < 1.3) { minAbs = 0.10; critAbs = 0.18; }
+    else if (refT < 2.4) { minAbs = 0.18; critAbs = 0.30; }
+    else if (refT < 6.0) { minAbs = 0.32; critAbs = 0.55; }
+    else { minAbs = 0.75; critAbs = 1.25; }
+  } else if (unit === "N") {
+    minPct = 28;
+    critPct = 50;
+    minAbs = 350;
+    critAbs = 700;
+  } else if (unit === "kg") {
+    minPct = 28;
+    critPct = 50;
+    minAbs = 35;
+    critAbs = 70;
+  } else {
+    minPct = 25;
+    critPct = 42;
+    minAbs = 0;
+  }
+
+  let summaryFlag = null;
+
+  // 1. Tjek om det BEDSTE forsøg stikker mistænkeligt langt af fra næstbedste (rammer ★ Bedst og Gns.)
+  const absBestDiff = Math.abs(best.val - second.val);
+  const pctBestDiff = second.val > 0 ? (absBestDiff / second.val) * 100 : 0;
+
+  if (pctBestDiff >= minPct && absBestDiff >= minAbs) {
+    const sev = (pctBestDiff >= critPct || absBestDiff >= critAbs) ? "critical" : "warn";
+    const dirWord = dir === "lower" ? "hurtigere" : "højere";
+    const signStr = dir === "lower" ? "-" : "+";
+    const reason = `Forsøg #${best.idx + 1} (${fmtQcDa(best.val, dec)}${uStr}) er ${signStr}${fmtQcDa(absBestDiff, dec)}${uStr} (${signStr}${fmtQcDa(pctBestDiff, 0)}%) ${dirWord} end næstbedste (${fmtQcDa(second.val, dec)}${uStr})`;
+    outlierMap.set(best.idx, { severity: sev, reason });
+
+    // Hvis brugeren manuelt har valgt et ANDET forsøg end stikkeren på .acp, skal runden ikke flagges i QC
+    const affectsChosen = pickedIdx === null || pickedIdx === undefined || mode === "avg" || mode === "best" || pickedIdx === best.idx;
+    if (affectsChosen) {
+      summaryFlag = {
+        severity: sev,
+        text: `Stor forsøgsspredning på ${label}: ${reason}`
+      };
+    }
+  }
+
+  // 2. Tjek om det DÅRLIGSTE forsøg er et tydeligt fejlforsøg (påvirker runden hvis Gns. er valgt, og vises altid som gul markering på selve boksen ved >= 3 forsøg)
+  const absWorstDiff = Math.abs(worst.val - secondWorst.val);
+  const pctWorstDiff = secondWorst.val > 0 ? (absWorstDiff / secondWorst.val) * 100 : 0;
+  const worstMinPct = unit === "s" ? 18 : 26;
+  const worstMinAbs = unit === "cm" ? 7.5 : unit === "s" ? Math.max(0.25, minAbs * 1.4) : minAbs * 1.15;
+
+  if (parsed.length >= 3 && !outlierMap.has(worst.idx) && pctWorstDiff >= worstMinPct && absWorstDiff >= worstMinAbs) {
+    const badWord = dir === "lower" ? "langsommere" : "lavere";
+    const reason = `Forsøg #${worst.idx + 1} (${fmtQcDa(worst.val, dec)}${uStr}) er ${fmtQcDa(absWorstDiff, dec)}${uStr} (${fmtQcDa(pctWorstDiff, 0)}%) ${badWord} end øvrige forsøg (muligt fejlforsøg)`;
+    outlierMap.set(worst.idx, { severity: "warn", reason });
+    if (mode === "avg" && !summaryFlag) {
+      summaryFlag = {
+        severity: "warn",
+        text: `Fejlforsøg trækker gennemsnit skævt på ${label}: ${reason}`
+      };
+    }
+  } else if (parsed.length === 2 && mode === "avg" && !summaryFlag && pctWorstDiff >= Math.max(25, minPct * 1.25) && absWorstDiff >= Math.max(minAbs, unit === "cm" ? 7.5 : 0)) {
+    const reason = `Stor forskel mellem de 2 forsøg (${fmtQcDa(best.val, dec)} vs. ${fmtQcDa(worst.val, dec)}${uStr}) med Gns. valgt`;
+    summaryFlag = {
+      severity: "warn",
+      text: `Stor forsøgsspredning på ${label}: ${reason}`
+    };
+  }
+
+  return { outlierMap, summaryFlag };
+}
+
+export function resolveAthleteEffectiveDisciplineId(ath, labSettingsOrTeams = null) {
+  const teams = Array.isArray(labSettingsOrTeams)
+    ? labSettingsOrTeams
+    : (labSettingsOrTeams?.teams || []);
+  const tags = (ath?.profile?.tags || []).map((t) => String(t || "").toLowerCase());
+  for (const tm of teams) {
+    if (tm.tag && tags.includes(String(tm.tag).toLowerCase())) {
+      return tm.disciplineId || ath?.profile?.disciplineId || "";
+    }
+  }
+  return ath?.profile?.disciplineId || "";
+}
+
+// Returnerer liste af { ath, test, flags: [{ type, severity, text, modIds }], hasCritical } pr. test med afvigelser
+export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
+  const results = [];
+  if (!ath) return results;
+  const labSettingsObj = Array.isArray(labSettingsOrTeams) ? null : labSettingsOrTeams;
+  const allModsCatalog = getAllTestModules(labSettingsObj);
+  const fieldMetaMap = new Map();
+  for (const mod of allModsCatalog) {
+    for (const f of mod.fields || []) {
+      if (!fieldMetaMap.has(f.key)) {
+        fieldMetaMap.set(f.key, { field: f, mod });
+      }
+    }
+  }
+  const athDiscId = resolveAthleteEffectiveDisciplineId(ath, labSettingsOrTeams);
+  const sex = ath?.profile?.sex || "";
+  const sortedTests = [...(ath?.tests || [])].sort((a, b) => String(a?.date || "").localeCompare(String(b?.date || "")));
+
+  let prevW = null;
+  let prevH = null;
+  let prevLbl = "";
+
+  const isFin = (v) => typeof v === "number" && Number.isFinite(v);
+  const parsePos = (v) => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(String(v).replace(",", "."));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+
+  for (const t of sortedTests) {
+    const m = t.metrics || {};
+    const flags = [];
+    const pushFlag = (type, severity, text, modIds = []) => flags.push({ type, severity, text, modIds });
+
+    const w = parsePos(t.weightKg);
+    const h = parsePos(t.heightCm);
+    const curLbl = (t.roundLabel || t.name || t.date || "Test").trim();
+
+    // LAG 1: Antropometri & udøverens egen historik
+    const isSwapped = w !== null && h !== null && w > 120 && h < 120;
+    if (isSwapped) {
+      pushFlag("bio", "critical", `Byttet rundt: Vægt (${fmtQcDa(w, 1)} kg) og højde (${fmtQcDa(h, 1)} cm)`, []);
+    } else {
+      if (w !== null && (w < 35 || w > 140)) {
+        pushFlag("bio", w < 28 || w > 155 ? "critical" : "warn", `Usædvanlig vægt (${fmtQcDa(w, 1)} kg)`, []);
+      }
+      if (h !== null && (h < 135 || h > 215)) {
+        pushFlag("bio", h < 125 || h > 225 ? "critical" : "warn", `Usædvanlig højde (${fmtQcDa(h, 1)} cm)`, []);
+      }
+      if (prevH !== null && h !== null) {
+        const dh = h - prevH;
+        if (dh < -2.5) {
+          pushFlag("bio", dh <= -5.0 ? "critical" : "warn", `Højde faldet ${fmtQcDa(prevH, 1)} → ${fmtQcDa(h, 1)} cm (${fmtQcDa(dh, 1)} cm ift. ${prevLbl})`, []);
+        } else if (dh > 12.0) {
+          pushFlag("bio", "warn", `Stor højdestigning ${fmtQcDa(prevH, 1)} → ${fmtQcDa(h, 1)} cm (+${fmtQcDa(dh, 1)} cm ift. ${prevLbl})`, []);
+        }
+      }
+      if (prevW !== null && w !== null) {
+        const dw = w - prevW;
+        if (Math.abs(dw) > 16.0) {
+          pushFlag("bio", Math.abs(dw) > 25.0 ? "critical" : "warn", `Stor vægtændring ${fmtQcDa(prevW, 1)} → ${fmtQcDa(w, 1)} kg (${dw > 0 ? "+" : ""}${fmtQcDa(dw, 1)} kg ift. ${prevLbl})`, []);
+        }
+      }
+    }
+    if (!isSwapped) {
+      if (w !== null && w >= 35 && w <= 140) prevW = w;
+      if (h !== null && h >= 135 && h <= 215) prevH = h;
+      if ((w !== null && w >= 35 && w <= 140) || (h !== null && h >= 135 && h <= 215)) prevLbl = curLbl;
+    }
+
+    // LAG 2: Sprint-fysik, mellemtider & forkert distance (20m vs. 30m)
+    const sprintMods = ["sprint_football", "sprint_handball"];
+    const s5 = isFin(m.sprint_5m) && m.sprint_5m > 0 ? m.sprint_5m : null;
+    const s10 = isFin(m.sprint_10m) && m.sprint_10m > 0 ? m.sprint_10m : null;
+    const s20 = isFin(m.sprint_20m) && m.sprint_20m > 0 ? m.sprint_20m : null;
+    const s30 = isFin(m.sprint_30m) && m.sprint_30m > 0 ? m.sprint_30m : null;
+    const kmh = isFin(m.sprint_max_kmh) && m.sprint_max_kmh > 0 ? m.sprint_max_kmh : null;
+
+    if (s5 !== null && (s5 < 0.65 || s5 > 1.45)) {
+      pushFlag("sprint", s5 < 0.58 || s5 > 1.65 ? "critical" : "warn", `Usædvanlig 5m tid (${fmtQcDa(s5, 2)} s)`, sprintMods);
+    }
+    if (s10 !== null && (s10 < 1.25 || s10 > 2.45)) {
+      pushFlag("sprint", s10 < 1.15 || s10 > 2.75 ? "critical" : "warn", `Usædvanlig 10m tid (${fmtQcDa(s10, 2)} s)`, sprintMods);
+    }
+    if (s20 !== null && (s20 < 2.35 || s20 > 4.30)) {
+      pushFlag("sprint", s20 < 2.15 || s20 > 4.80 ? "critical" : "warn", `Usædvanlig 20m tid (${fmtQcDa(s20, 2)} s)`, ["sprint_handball"]);
+    }
+    if (s30 !== null) {
+      if (s30 < 3.45) {
+        pushFlag("sprint", "critical", `30m tid for lav (${fmtQcDa(s30, 2)} s — sandsynligvis 20m distance i 30m-felt)`, sprintMods);
+      } else if (s10 !== null && (s30 - s10) < 1.95) {
+        const dt1030 = s30 - s10;
+        pushFlag("sprint", "critical", `Urealistisk 10–30m split (${fmtQcDa(dt1030, 2)} s: 10m=${fmtQcDa(s10, 2)}s, 30m=${fmtQcDa(s30, 2)}s — ligner 20m tid)`, sprintMods);
+      } else if (athDiscId === "haandbold" && s20 === null && !(t.activeModules || []).includes("sprint_football")) {
+        pushFlag("sprint", "warn", `30m sprint (${fmtQcDa(s30, 2)} s) registreret på håndboldspiller uden 20m tid`, sprintMods);
+      } else if (s30 > 5.80) {
+        pushFlag("sprint", "warn", `Meget høj 30m tid (${fmtQcDa(s30, 2)} s)`, ["sprint_football"]);
+      }
+    }
+    if (s5 !== null && s10 !== null) {
+      const dt510 = s10 - s5;
+      if (dt510 <= 0) {
+        pushFlag("sprint", "critical", `Mellemtidsfejl: 10m (${fmtQcDa(s10, 2)} s) ≤ 5m (${fmtQcDa(s5, 2)} s)`, sprintMods);
+      } else if (dt510 < 0.48 || dt510 > 1.35) {
+        pushFlag("sprint", dt510 < 0.40 ? "critical" : "warn", `Usædvanlig 5–10m split (${fmtQcDa(dt510, 2)} s)`, sprintMods);
+      }
+    }
+    if (s10 !== null && s20 !== null) {
+      const dt1020 = s20 - s10;
+      if (dt1020 <= 0) {
+        pushFlag("sprint", "critical", `Mellemtidsfejl: 20m (${fmtQcDa(s20, 2)} s) ≤ 10m (${fmtQcDa(s10, 2)} s)`, ["sprint_handball"]);
+      } else if (dt1020 < 0.88 || dt1020 > 2.25) {
+        pushFlag("sprint", dt1020 < 0.75 ? "critical" : "warn", `Usædvanlig 10–20m split (${fmtQcDa(dt1020, 2)} s)`, ["sprint_handball"]);
+      }
+    }
+    if (s20 !== null && s30 !== null && s30 >= s20) {
+      const dt2030 = s30 - s20;
+      if (dt2030 < 0.80) {
+        pushFlag("sprint", "critical", `Usædvanlig 20–30m split (${fmtQcDa(dt2030, 2)} s)`, sprintMods);
+      }
+    } else if (s20 !== null && s30 !== null && s30 < s20) {
+      pushFlag("sprint", "critical", `Mellemtidsfejl: 30m (${fmtQcDa(s30, 2)} s) < 20m (${fmtQcDa(s20, 2)} s)`, sprintMods);
+    }
+    if (kmh !== null && (kmh < 18.0 || kmh > 37.5)) {
+      pushFlag("sprint", kmh > 40.0 || kmh < 14.0 ? "critical" : "warn", `Usædvanlig topfart (${fmtQcDa(kmh, 1)} km/t)`, ["sprint_football"]);
+    }
+
+    // LAG 3: Hop, Kraftplatform-artefakter & Biomekanik (CMJ, Abalakov, Jump & Reach, DJ, IMTP)
+    const cmjMat = isFin(m.cmj_mat_height) && m.cmj_mat_height > 0 ? m.cmj_mat_height : null;
+    const cmjArms = isFin(m.cmj_arms_height) && m.cmj_arms_height > 0 ? m.cmj_arms_height : null;
+    const cmjFp = isFin(m.cmj_fp_height) && m.cmj_fp_height > 0 ? m.cmj_fp_height : null;
+    const jr = isFin(m.jr_both_two_standing) && m.jr_both_two_standing > 0 ? m.jr_both_two_standing : null;
+
+    if (cmjMat !== null && (cmjMat < 12 || cmjMat > 68)) {
+      pushFlag("cmj", cmjMat < 9 || cmjMat > 75 ? "critical" : "warn", `Usædvanlig CMJ Springmåtte (${fmtQcDa(cmjMat, 1)} cm)`, ["cmj_simple"]);
+    }
+    if (cmjArms !== null && (cmjArms < 15 || cmjArms > 78)) {
+      pushFlag("cmj", cmjArms < 10 || cmjArms > 85 ? "critical" : "warn", `Usædvanlig Abalakov m. arme (${fmtQcDa(cmjArms, 1)} cm)`, ["cmj_arms"]);
+    }
+    if (cmjMat !== null && cmjArms !== null) {
+      if (cmjArms < cmjMat - 1.5) {
+        pushFlag("cmj", "warn", `CMJ m. arme (${fmtQcDa(cmjArms, 1)} cm) er lavere end CMJ u. arme (${fmtQcDa(cmjMat, 1)} cm)`, ["cmj_simple", "cmj_arms"]);
+      } else if (cmjArms - cmjMat > 18.0) {
+        pushFlag("cmj", "warn", `Meget stor forskel på CMJ m./u. arme (+${fmtQcDa(cmjArms - cmjMat, 1)} cm)`, ["cmj_simple", "cmj_arms"]);
+      }
+    }
+    if (jr !== null && (jr < 18 || jr > 95)) {
+      pushFlag("cmj", jr < 12 || jr > 105 ? "critical" : "warn", `Usædvanlig Jump & Reach (${fmtQcDa(jr, 1)} cm)`, ["jump_reach"]);
+    }
+    if (jr !== null && cmjMat !== null && jr < cmjMat - 2.0) {
+      pushFlag("cmj", "warn", `Jump & Reach (${fmtQcDa(jr, 1)} cm) er lavere end CMJ u. arme på måtte (${fmtQcDa(cmjMat, 1)} cm)`, ["jump_reach", "cmj_simple"]);
+    }
+
+    if (cmjFp !== null && (cmjFp < 10 || cmjFp > 72)) {
+      pushFlag("cmj", cmjFp < 8 || cmjFp > 78 ? "critical" : "warn", `Usædvanlig CMJ Kraftplatform (${fmtQcDa(cmjFp, 1)} cm)`, ["cmj_force"]);
+    }
+    if (isFin(m.cmj_fp_time_total) && (m.cmj_fp_time_total < 0.30 || m.cmj_fp_time_total > 1.50)) {
+      pushFlag("cmj", "critical", `CMJ Kraftplatform fase-artefakt (total tid ${fmtQcDa(m.cmj_fp_time_total, 2)} s)`, ["cmj_force"]);
+    } else if (isFin(m.cmj_fp_flight_total_ratio) && m.cmj_fp_flight_total_ratio > 1.30) {
+      pushFlag("cmj", "critical", `CMJ Kraftplatform ratio-fejl (svæv/afsæt ${fmtQcDa(m.cmj_fp_flight_total_ratio, 2)})`, ["cmj_force"]);
+    } else if (cmjFp !== null && isFin(m.cmj_fp_max_pos_power) && m.cmj_fp_max_pos_power <= 500) {
+      pushFlag("cmj", "critical", `CMJ Kraftplatform mangler positiv power (${fmtQcDa(m.cmj_fp_max_pos_power, 0)} W)`, ["cmj_force"]);
+    }
+
+    if (isFin(m.dj_contact_time) && m.dj_contact_time > 0 && (m.dj_contact_time < 0.12 || m.dj_contact_time > 0.45)) {
+      pushFlag("dj", m.dj_contact_time < 0.10 || m.dj_contact_time > 0.55 ? "critical" : "warn", `DJ kontakttid uden for normal (${fmtQcDa(m.dj_contact_time, 2)} s)`, ["dj_force", "dj_mat"]);
+    }
+    if (isFin(m.dj_height) && m.dj_height > 0 && (m.dj_height < 10 || m.dj_height > 60)) {
+      pushFlag("dj", m.dj_height < 7 || m.dj_height > 68 ? "critical" : "warn", `Usædvanlig Drop Jump højde (${fmtQcDa(m.dj_height, 1)} cm)`, ["dj_force", "dj_mat"]);
+    }
+
+    const imtpN = isFin(m.imtp_max_force_n) && m.imtp_max_force_n > 0 ? m.imtp_max_force_n : null;
+    if (imtpN !== null && (imtpN < 550 || imtpN > 4800)) {
+      pushFlag("imtp", imtpN < 450 || imtpN > 5500 ? "critical" : "warn", `Usædvanlig IMTP Max Force (${fmtQcDa(imtpN, 0)} N)`, ["imtp"]);
+    }
+    if (imtpN !== null && ((isFin(m.imtp_rfd_100) && m.imtp_rfd_100 <= 0) || (isFin(m.imtp_rfd_250) && m.imtp_rfd_250 <= 0))) {
+      pushFlag("imtp", "critical", `IMTP RFD er 0 N/s trods kraftmåling (justér t0-startstreg på kurven)`, ["imtp"]);
+    } else if ((isFin(m.imtp_rfd_100) && m.imtp_rfd_100 > 18000) || (isFin(m.imtp_rfd_250) && m.imtp_rfd_250 > 14000)) {
+      pushFlag("imtp", "warn", `Meget høj IMTP RFD (${fmtQcDa(m.imtp_rfd_100 || m.imtp_rfd_250, 0)} N/s)`, ["imtp"]);
+    }
+
+    // Tjek det valgte IMTP .acp-forsøg for nedadgående bevægelse (countermovement / vægtaflastnings-dyk >= 25 N før træk-start t0)
+    const imtpModObj = t.trialsByModule?.imtp;
+    if (Array.isArray(imtpModObj?.trials) && imtpModObj.trials.length > 0) {
+      const selM = imtpModObj.selectionMode || "best";
+      const targetImtpTrials = selM === "avg"
+        ? imtpModObj.trials
+        : [
+            (selM === "best"
+              ? imtpModObj.trials.find((x) => x.id === imtpModObj.bestTrialId)
+              : imtpModObj.trials.find((x) => x.id === selM)) || imtpModObj.trials[0]
+          ].filter(Boolean);
+
+      let worstDipN = 0;
+      let worstDipSec = null;
+      for (const tr of targetImtpTrials) {
+        const dipRes = measureImtpTrialPrePullDip(tr);
+        if (dipRes.dipN > worstDipN) {
+          worstDipN = dipRes.dipN;
+          worstDipSec = dipRes.dipSec;
+        }
+      }
+      if (worstDipN >= 25) {
+        const dipSev = worstDipN >= 75 ? "critical" : "warn";
+        pushFlag(
+          "imtp",
+          dipSev,
+          `IMTP nedadgående bevægelse før træk-start (-${fmtQcDa(worstDipN, 0)} N dyk${worstDipSec !== null ? ` @ ${fmtQcDa(worstDipSec, 2)}s` : ""})`,
+          ["imtp"]
+        );
+      }
+    }
+
+    // Tjek Squat Jump (sj_force) for nedadgående bevægelse før afsæt (skal være rent koncentrisk fra bundposition)
+    const sjModObj = t.trialsByModule?.sj_force;
+    if (Array.isArray(sjModObj?.trials) && sjModObj.trials.length > 0) {
+      const selSj = sjModObj.selectionMode || "best";
+      const chosenSj = (selSj === "best"
+        ? sjModObj.trials.find((x) => x.id === sjModObj.bestTrialId)
+        : sjModObj.trials.find((x) => x.id === selSj)) || sjModObj.trials[0];
+      if (chosenSj?.markers?.hadDipWarning) {
+        const sjDipTxt = isFin(chosenSj.markers.sjDipN) && chosenSj.markers.sjDipN > 0 ? ` (-${fmtQcDa(chosenSj.markers.sjDipN, 0)} N)` : "";
+        pushFlag("cmj", "warn", `Squat Jump: Nedadgående countermovement-dyk${sjDipTxt} registreret før afsæt`, ["sj_force"]);
+      }
+    }
+
+    // LAG 4: Agility, Asymmetri & Yo-Yo protokol-tjek
+    if (isFin(m.dhf_agility_sec) && m.dhf_agility_sec > 0 && (m.dhf_agility_sec < 6.80 || m.dhf_agility_sec > 12.50)) {
+      pushFlag("agility", m.dhf_agility_sec < 6.30 || m.dhf_agility_sec > 14.0 ? "critical" : "warn", `Usædvanlig DHF Agility tid (${fmtQcDa(m.dhf_agility_sec, 2)} s — mulig fotocelle-fejl)`, ["dhf_agility"]);
+    }
+    if (isFin(m.agility_sec) && m.agility_sec > 0 && (m.agility_sec < 6.80 || m.agility_sec > 12.50)) {
+      pushFlag("agility", m.agility_sec < 6.30 || m.agility_sec > 14.0 ? "critical" : "warn", `Usædvanlig Agility tid (${fmtQcDa(m.agility_sec, 2)} s)`, ["agility_single"]);
+    }
+    if (isFin(m.agility_right) && m.agility_right > 0 && (m.agility_right < 7.00 || m.agility_right > 11.80)) {
+      pushFlag("agility", m.agility_right < 6.40 || m.agility_right > 13.0 ? "critical" : "warn", `Usædvanlig Arrow Højre (${fmtQcDa(m.agility_right, 2)} s)`, ["agility_lr"]);
+    }
+    if (isFin(m.agility_left) && m.agility_left > 0 && (m.agility_left < 7.00 || m.agility_left > 11.80)) {
+      pushFlag("agility", m.agility_left < 6.40 || m.agility_left > 13.0 ? "critical" : "warn", `Usædvanlig Arrow Venstre (${fmtQcDa(m.agility_left, 2)} s)`, ["agility_lr"]);
+    }
+    if (isFin(m.agility_asym_pct) && m.agility_asym_pct > 10) {
+      pushFlag("asym", m.agility_asym_pct > 16 ? "critical" : "warn", `Høj Arrow H/V asymmetri (${fmtQcDa(m.agility_asym_pct, 1)} %)`, ["agility_lr"]);
+    }
+    if (isFin(m.ag5105_asym_pct) && m.ag5105_asym_pct > 10) {
+      pushFlag("asym", m.ag5105_asym_pct > 16 ? "critical" : "warn", `Høj 5-10-5 H/V asymmetri (${fmtQcDa(m.ag5105_asym_pct, 1)} %)`, ["agility_5105"]);
+    }
+
+    const ir1 = isFin(m.yoyo_ir1_m) && m.yoyo_ir1_m > 0 ? m.yoyo_ir1_m : null;
+    const ir2 = isFin(m.yoyo_ir2_m) && m.yoyo_ir2_m > 0 ? m.yoyo_ir2_m : null;
+    if (ir1 !== null) {
+      if (ir1 < 160 || ir1 > 3200) pushFlag("yoyo", "warn", `Usædvanlig Yo-Yo IR1 distance (${fmtQcDa(ir1, 0)} m)`, ["yoyo_ir1"]);
+      else if (Math.round(ir1) % 40 !== 0) pushFlag("yoyo", "warn", `Yo-Yo IR1 (${fmtQcDa(ir1, 0)} m) går ikke op i 40 m shuttles`, ["yoyo_ir1"]);
+    }
+    if (ir2 !== null) {
+      if (ir2 < 160 || ir2 > 2400) pushFlag("yoyo", "warn", `Usædvanlig Yo-Yo IR2 distance (${fmtQcDa(ir2, 0)} m)`, ["yoyo_ir2"]);
+      else if (Math.round(ir2) % 40 !== 0) pushFlag("yoyo", "warn", `Yo-Yo IR2 (${fmtQcDa(ir2, 0)} m) går ikke op i 40 m shuttles`, ["yoyo_ir2"]);
+      if (sex === "Kvinde" && ir2 >= 1200) {
+        pushFlag("yoyo", "warn", `Kvinde med høj Yo-Yo IR2 (${fmtQcDa(ir2, 0)} m — sandsynligvis løbet IR1)`, ["yoyo_ir2"]);
+      }
+    }
+
+    // LAG 5: Forsøgs-spredning inden for samme test (Springmåtte, Jump & Reach, Sprint-løb, Agility & .acp-forsøg)
+    if (t.scalarTrials && typeof t.scalarTrials === "object") {
+      for (const [fKey, arr] of Object.entries(t.scalarTrials)) {
+        if (!Array.isArray(arr) || arr.length < 2) continue;
+        const meta = fieldMetaMap.get(fKey);
+        const fDef = meta?.field || (fKey.startsWith("jr_") ? { key: fKey, label: describeJumpReachVariantKey(fKey), unit: "cm", dec: 1, dir: "higher" } : null);
+        const modObj = meta?.mod || (fKey.startsWith("jr_") ? allModsCatalog.find((x) => x.id === "jump_reach") : null);
+        // Hvis der allerede findes coupledTrials eller .acp-forsøg på modulet, håndteres spredningen dér
+        if (modObj && Array.isArray(t.coupledTrials?.[modObj.id]) && t.coupledTrials[modObj.id].length > 0) continue;
+        if (modObj && Array.isArray(t.trialsByModule?.[modObj.id]?.trials) && t.trialsByModule[modObj.id].trials.length > 0) continue;
+
+        const mode = t.scalarTrialModes?.[fKey] || "best";
+        const lbl = modObj ? (modObj.shortName || modObj.name) : (fDef?.label || fKey);
+        const { summaryFlag } = evaluateTrialSpreadOutliers(arr, {
+          dir: fDef?.dir || "higher",
+          unit: fDef?.unit || "cm",
+          dec: fDef?.dec ?? 1,
+          mode,
+          label: fDef && modObj && (modObj.fields || []).filter((x) => x.editable && !x.derived).length > 1 ? `${lbl} (${fDef.label})` : lbl
+        });
+        if (summaryFlag) {
+          pushFlag("spread", summaryFlag.severity, summaryFlag.text, modObj ? [modObj.id] : []);
+        }
+      }
+    }
+
+    if (t.coupledTrials && typeof t.coupledTrials === "object") {
+      for (const [modId, runs] of Object.entries(t.coupledTrials)) {
+        if (!Array.isArray(runs) || runs.length < 2) continue;
+        const modObj = allModsCatalog.find((x) => x.id === modId);
+        if (!modObj) continue;
+        const cMode = t.coupledTrialModes?.[modId] || "best_run";
+        const bestRunIdx = typeof t._bestCoupledRunIdx?.[modId] === "number" ? t._bestCoupledRunIdx[modId] : null;
+        const editFields = (modObj.fields || []).filter((f) => f.editable && !f.derived);
+        let bestSpreadFlag = null;
+        for (const fDef of editFields) {
+          const colVals = runs.map((r) => r?.[fDef.key]);
+          const { summaryFlag } = evaluateTrialSpreadOutliers(colVals, {
+            dir: fDef.dir || "lower",
+            unit: fDef.unit || "s",
+            dec: fDef.dec ?? 2,
+            mode: cMode === "best_splits" ? "best" : "best",
+            pickedIdx: cMode === "best_run" ? bestRunIdx : null,
+            label: `${modObj.shortName || modObj.name} (${fDef.label})`
+          });
+          if (summaryFlag) {
+            if (!bestSpreadFlag || (summaryFlag.severity === "critical" && bestSpreadFlag.severity !== "critical")) {
+              bestSpreadFlag = summaryFlag;
+            }
+          }
+        }
+        if (bestSpreadFlag) {
+          pushFlag("spread", bestSpreadFlag.severity, bestSpreadFlag.text, [modId]);
+        }
+      }
+    }
+
+    if (t.trialsByModule && typeof t.trialsByModule === "object") {
+      for (const [modId, mObj] of Object.entries(t.trialsByModule)) {
+        const trList = Array.isArray(mObj?.trials) ? mObj.trials : [];
+        if (trList.length < 2) continue;
+        const modObj = allModsCatalog.find((x) => x.id === modId);
+        const primKey = modObj?.primaryMetric;
+        if (!primKey) continue;
+        const fDef = (modObj.fields || []).find((f) => f.key === primKey);
+        const selMode = mObj.selectionMode || "best";
+        const pickedIdx = (selMode !== "best" && selMode !== "avg")
+          ? trList.findIndex((tr) => tr.id === selMode)
+          : null;
+        const vals = trList.map((tr) => tr?.metrics?.[primKey]);
+        const { summaryFlag } = evaluateTrialSpreadOutliers(vals, {
+          dir: fDef?.dir || "higher",
+          unit: fDef?.unit || "cm",
+          dec: fDef?.dec ?? 1,
+          mode: selMode === "avg" ? "avg" : "best",
+          pickedIdx: pickedIdx !== null && pickedIdx >= 0 ? pickedIdx : null,
+          label: `${modObj.shortName || modObj.name} (.acp)`
+        });
+        if (summaryFlag) {
+          pushFlag("spread", summaryFlag.severity, summaryFlag.text, [modId]);
+        }
+      }
+    }
+
+    if (flags.length) {
+      const hasCritical = flags.some((f) => f.severity === "critical");
+      results.push({ ath, test: t, flags, hasCritical });
+    }
+  }
+  return results;
+}
+
+export function getTestQcEntry(ath, testId, labSettingsOrTeams = null) {
+  if (!ath || !testId) return null;
+  const all = evaluateAthleteQcAnomalies(ath, labSettingsOrTeams);
+  return all.find((x) => x.test.id === testId) || null;
 }
