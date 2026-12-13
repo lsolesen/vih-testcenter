@@ -1,36 +1,36 @@
-// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v43)
-const APP_VERSION = "v43";
-const CACHE_NAME = "force-spring-test-lab-v43";
+// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v46)
+const APP_VERSION = "v46";
+const CACHE_NAME = "force-spring-test-lab-v46";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
   "./assets/pwa-icon.svg",
-  "./css/base.css?v=43",
-  "./css/layout.css?v=43",
-  "./css/components.css?v=43",
-  "./css/charts.css?v=43",
-  "./css/feedback-print.css?v=43",
-  "./js/app.js?v=43",
-  "./js/storage.js?v=43",
-  "./js/acp-parser.js?v=43",
-  "./js/charts-svg.js?v=43",
-  "./js/cloud-sync.js?v=43",
-  "./js/ipad-helper.js?v=43",
-  "./js/focus-guard.js?v=43",
-  "./js/qr-svg.js?v=43",
-  "./js/dnd-sortable.js?v=43",
-  "./js/ezejump-importer.js?v=43",
-  "./js/tester-combo.js?v=43",
-  "./js/forceplate-live.js?v=43",
-  "./js/views/data-view.js?v=43",
-  "./js/views/analysis-view.js?v=43",
-  "./js/views/profile-view.js?v=43",
-  "./js/views/overview-report-view.js?v=43",
-  "./js/views/teams-floor-view.js?v=43",
-  "./js/views/lab-analytics-view.js?v=43",
-  "./js/views/tests-hub-view.js?v=43",
-  "./js/views/users-view.js?v=43"
+  "./css/base.css?v=46",
+  "./css/layout.css?v=46",
+  "./css/components.css?v=46",
+  "./css/charts.css?v=46",
+  "./css/feedback-print.css?v=46",
+  "./js/app.js?v=46",
+  "./js/storage.js?v=46",
+  "./js/acp-parser.js?v=46",
+  "./js/charts-svg.js?v=46",
+  "./js/cloud-sync.js?v=46",
+  "./js/ipad-helper.js?v=46",
+  "./js/focus-guard.js?v=46",
+  "./js/qr-svg.js?v=46",
+  "./js/dnd-sortable.js?v=46",
+  "./js/ezejump-importer.js?v=46",
+  "./js/tester-combo.js?v=46",
+  "./js/forceplate-live.js?v=46",
+  "./js/views/data-view.js?v=46",
+  "./js/views/analysis-view.js?v=46",
+  "./js/views/profile-view.js?v=46",
+  "./js/views/overview-report-view.js?v=46",
+  "./js/views/teams-floor-view.js?v=46",
+  "./js/views/lab-analytics-view.js?v=46",
+  "./js/views/tests-hub-view.js?v=46",
+  "./js/views/users-view.js?v=46"
 ];
 
 self.addEventListener("install", (event) => {

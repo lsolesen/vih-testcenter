@@ -1,8 +1,8 @@
 // js/views/analysis-view.js — Interaktiv Kraftplatform-analyse med visuelle streger, kurvesletning, rådata-tabel & CSV-eksport
-import { getModuleById, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip } from "../storage.js?v=43";
-import { analyzeForceTrial, decodeCompactSeries } from "../acp-parser.js?v=43";
-import { renderForceCurveSvg } from "../charts-svg.js?v=43";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=43";
+import { getModuleById, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip } from "../storage.js?v=46";
+import { analyzeForceTrial, decodeCompactSeries } from "../acp-parser.js?v=46";
+import { renderForceCurveSvg } from "../charts-svg.js?v=46";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=46";
 
 let uiSelectedModId = null;
 let uiSelectedTrialId = null;

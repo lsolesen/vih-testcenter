@@ -14,11 +14,11 @@
   <link rel="apple-touch-icon" href="assets/pwa-icon.svg" />
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
-  <link rel="stylesheet" href="css/base.css?v=43" />
-  <link rel="stylesheet" href="css/layout.css?v=43" />
-  <link rel="stylesheet" href="css/components.css?v=43" />
-  <link rel="stylesheet" href="css/charts.css?v=43" />
-  <link rel="stylesheet" href="css/feedback-print.css?v=43" media="all" />
+  <link rel="stylesheet" href="css/base.css?v=46" />
+  <link rel="stylesheet" href="css/layout.css?v=46" />
+  <link rel="stylesheet" href="css/components.css?v=46" />
+  <link rel="stylesheet" href="css/charts.css?v=46" />
+  <link rel="stylesheet" href="css/feedback-print.css?v=46" media="all" />
   <!-- SheetJS for CSV / Excel team roster import & html2canvas for PNG export -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" defer></script>
@@ -271,7 +271,7 @@
         <div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <h2 style="margin:0;">⚙️ Generelle indstillinger</h2>
-            <span class="badge badge-neutral mono">v43</span>
+            <span class="badge badge-neutral mono">v46</span>
           </div>
           <div class="help-text mt-4">Backup, rapport-logo, Firebase Cloud (<code>force_workspaces</code>) &amp; Papirkurv</div>
         </div>
@@ -290,7 +290,8 @@
 
       <!-- TAB: BACKUP & DATA -->
       <div id="settingsTabBackup" class="modal-body hidden">
-        <p class="help-text">Alle hold, disciplinpakker, udøvere og kraftkurver gemmes øjeblikkeligt i <code>localStorage</code> (samt i Firebase Cloud hvis aktivt).</p>
+        <p class="help-text">Alle hold, disciplinpakker, udøvere og kraftkurver gemmes øjeblikkeligt i <code>IndexedDB</code> (samt i Firebase Cloud hvis aktivt).</p>
+        <div class="help-text" style="margin:6px 0 12px;padding:8px 10px;border-radius:8px;background:rgba(34,197,94,0.08);border:1px solid rgba(34,197,94,0.28);">🔒 <strong>App- &amp; Skema-lås aktiv:</strong> Eksporterede filer stemples med <code>appId: "vih-kraft-test-lab"</code> og <code>schemaVersion: 1</code>, og importen blokerer automatisk JSON-filer fra andre apps.</div>
         <div class="backup-grid">
           <div class="backup-box">
             <h3>1. Eksportér JSON</h3>
@@ -457,6 +458,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/app.js?v=43"></script>
+  <script type="module" src="js/app.js?v=46"></script>
 </body>
 </html>

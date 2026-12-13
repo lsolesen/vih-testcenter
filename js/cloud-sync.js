@@ -354,6 +354,8 @@ function serializeMetaForCloud(state) {
   }));
 
   const buildPayload = (tAthletes, tTests) => ({
+    appId: "vih-kraft-test-lab",
+    schemaVersion: 1,
     updatedAt: Date.now(),
     labSettingsSync: {
       disciplines: state.labSettings?.disciplines || [],

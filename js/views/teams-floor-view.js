@@ -20,10 +20,10 @@ import {
   isDefaultFloorIpadModule,
   normalizeSexValue,
   uid
-} from "../storage.js?v=43";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
-import { attachDragSort } from "../dnd-sortable.js?v=43";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=43";
+} from "../storage.js?v=46";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
+import { attachDragSort } from "../dnd-sortable.js?v=46";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=46";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -33,11 +33,12 @@ import {
   applyParsedImportToTeamRound,
   parseTeamAcpBatchFiles,
   isAcpFileList,
+  extractDroppedFilesFromDataTransfer,
   findTeamMergeSuggestions,
   makeCanonicalMergePairKey,
   compareAthleteDobs,
   normName
-} from "../ezejump-importer.js?v=43";
+} from "../ezejump-importer.js?v=46";
 
 let activeSubTab = "teams_list"; // 'teams_list' | 'merge' | 'disciplines'
 
@@ -82,6 +83,7 @@ let teamBatchRoundLabel = "";
 let teamBatchRoundDate = "";
 let teamBatchEquipName = "";
 let teamBatchNewSex = "Mand";
+let teamBatchShowAllCenterAthletes = false;
 let csvPreviewRows = [];
 let teamBannerMsg = "";
 
@@ -351,9 +353,13 @@ export function renderTeamsFloorView({
 
   // Helper: render inline Import Drawer right underneath the chosen Team Row!
   const renderTeamInlineImportDrawer = (tm) => {
-    const teamMembers = membersByTagLow.get(String(tm.tag || tm.name || "").toLowerCase()) || [];
+    const rawTeamMembers = membersByTagLow.get(String(tm.tag || tm.name || "").toLowerCase()) || [];
+    const teamMembers = [...rawTeamMembers].sort((a, b) => String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da"));
     const teamMemberIdSet = new Set(teamMembers.map((m) => m.id));
-    const otherCenterAthletes = allActiveAthletes.filter((a) => !teamMemberIdSet.has(a.id));
+    const otherCenterAthletes = allActiveAthletes
+      .filter((a) => !teamMemberIdSet.has(a.id) && a.profile?.category !== "Eksempel")
+      .sort((a, b) => String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da"));
+    const otherCenterById = new Map(otherCenterAthletes.map((a) => [a.id, a]));
     const tmDisc = getDisciplineById(tm.disciplineId, state.labSettings);
     const stdMods = getEffectiveModulesForTeam(tm, state.labSettings);
 
@@ -489,13 +495,21 @@ export function renderTeamsFloorView({
                 `).join("")}
               </div>
 
-              <div class="flex-between mb-6">
+              <div class="flex-between mb-6" style="gap:8px;flex-wrap:wrap;">
                 <span style="font-size:11.5px;font-weight:800;color:#0f5c8a;">SPILLERE I FILEN (${p.athletes.length}) — KLIK PÅ ET FORSØG FOR TIL/FRA:</span>
-                <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                  ${cntId ? `<span class="eze-match-badge m-id">🔗 ${cntId} ID-match</span>` : ""}
-                  ${cntEx ? `<span class="eze-match-badge m-exact">✓ ${cntEx} Eksakt</span>` : ""}
-                  ${cntFz ? `<span class="eze-match-badge m-fuzzy">⚡ ${cntFz} Foreslået</span>` : ""}
-                  ${cntNew ? `<span class="eze-match-badge m-new">➕ ${cntNew} Nye</span>` : ""}
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  ${otherCenterAthletes.length ? `
+                    <label class="checkbox-inline" style="font-size:11.5px;font-weight:700;color:#475569;" title="Som standard vises kun holdets egne ${teamMembers.length} spillere i dropdown-listen.">
+                      <input type="checkbox" id="tmEzeShowAllCenterChk" ${teamBatchShowAllCenterAthletes ? "checked" : ""} />
+                      <span>Vis også andre hold i dropdown (${otherCenterAthletes.length})</span>
+                    </label>
+                  ` : ""}
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    ${cntId ? `<span class="eze-match-badge m-id">🔗 ${cntId} ID-match</span>` : ""}
+                    ${cntEx ? `<span class="eze-match-badge m-exact">✓ ${cntEx} Eksakt</span>` : ""}
+                    ${cntFz ? `<span class="eze-match-badge m-fuzzy">⚡ ${cntFz} Foreslået</span>` : ""}
+                    ${cntNew ? `<span class="eze-match-badge m-new">➕ ${cntNew} Nye</span>` : ""}
+                  </div>
                 </div>
               </div>
 
@@ -517,20 +531,28 @@ export function renderTeamsFloorView({
                         : imp.matchConfidence === "exact" ? "m-exact" : "m-fuzzy";
                       return `
                         <tr>
-                          <td><strong>${esc(imp.cleanName)}</strong></td>
+                          <td><strong>${esc(imp.cleanName)}</strong>${imp.rawName && imp.rawName !== imp.cleanName ? `<div class="help-text" style="font-size:10.5px;">Fil: ${esc(imp.rawName)}</div>` : ""}</td>
                           <td><span class="eze-match-badge ${bCls}">${esc(imp.matchReason)}</span></td>
                           <td style="min-width:230px;">
                             <select class="select-input tm-eze-ath-sel" data-ridx="${rIdx}" style="height:29px;font-size:12px;font-weight:700;">
                               <option value="__create_new__" ${imp.matchedAthleteId === "__create_new__" ? "selected" : ""}>➕ Opret som ny på ${esc(tm.name)}</option>
                               <option value="__skip__" ${imp.matchedAthleteId === "__skip__" ? "selected" : ""}>🚫 Spring over</option>
                               ${teamMembers.length ? `
-                                <optgroup label="🏟️ På ${esc(tm.name)}">
+                                <optgroup label="🏟️ Spillere på ${esc(tm.name)} (${teamMembers.length})">
                                   ${teamMembers.map((a) => `<option value="${esc(a.id)}" ${imp.matchedAthleteId === a.id ? "selected" : ""}>👤 ${esc(a.profile?.name)}</option>`).join("")}
                                 </optgroup>
                               ` : ""}
-                              ${otherCenterAthletes.length ? `
-                                <optgroup label="Øvrige i testcentret">
-                                  ${otherCenterAthletes.map((a) => `<option value="${esc(a.id)}" ${imp.matchedAthleteId === a.id ? "selected" : ""}>${esc(a.profile?.name)}</option>`).join("")}
+                              ${!teamBatchShowAllCenterAthletes && otherCenterById.has(imp.matchedAthleteId) ? (() => {
+                                const oAth = otherCenterById.get(imp.matchedAthleteId);
+                                return `
+                                  <optgroup label="Valgt fra andet hold">
+                                    <option value="${esc(oAth.id)}" selected>${esc(oAth.profile?.name)} (${esc(oAth.profile?.groupTag || "intet hold")})</option>
+                                  </optgroup>
+                                `;
+                              })() : ""}
+                              ${teamBatchShowAllCenterAthletes && otherCenterAthletes.length ? `
+                                <optgroup label="Øvrige i testcentret (${otherCenterAthletes.length})">
+                                  ${otherCenterAthletes.map((a) => `<option value="${esc(a.id)}" ${imp.matchedAthleteId === a.id ? "selected" : ""}>${esc(a.profile?.name)} (${esc(a.profile?.groupTag || "intet hold")})</option>`).join("")}
                                 </optgroup>
                               ` : ""}
                             </select>
@@ -543,7 +565,8 @@ export function renderTeamsFloorView({
                             if (!trials.length || act.targetModuleId === "__ignore__") return `<td>–</td>`;
                             const tMod = getModuleById(act.targetModuleId, state.labSettings);
                             const lowBetter = tMod?.category === "sprint" || /sprint|agility|arrow|\d+\s*m/i.test(act.activityTitle);
-                            const getNum = (tr) => typeof tr.jumpHeight === "number" ? tr.jumpHeight : typeof tr.totalTimeSec === "number" ? tr.totalTimeSec : tr.rsi ?? null;
+                            const isForcePeak = tMod?.id === "imtp" || trials.some((t) => typeof t.forcePeakN === "number" && t.forcePeakN > 0);
+                            const getNum = (tr) => isForcePeak && typeof tr.forcePeakN === "number" ? tr.forcePeakN : typeof tr.jumpHeight === "number" ? tr.jumpHeight : typeof tr.totalTimeSec === "number" ? tr.totalTimeSec : tr.rsi ?? null;
                             const actNums = trials.filter((t) => !t.excluded).map(getNum).filter((v) => typeof v === "number" && v > 0);
                             const bestV = actNums.length ? (lowBetter ? Math.min(...actNums) : Math.max(...actNums)) : null;
                             return `
@@ -551,12 +574,13 @@ export function renderTeamsFloorView({
                                 <div style="display:flex;gap:4px;flex-wrap:wrap;">
                                   ${trials.map((tr) => {
                                     const v = getNum(tr);
-                                    const fmt = typeof v === "number" ? v.toFixed(lowBetter ? 2 : 1).replace(".", ",") : "–";
+                                    const fmt = typeof v === "number" ? (isForcePeak ? String(Math.round(v)) : v.toFixed(lowBetter ? 2 : 1).replace(".", ",")) : "–";
+                                    const unitSuf = isForcePeak ? " N" : (lowBetter ? "s" : " cm");
                                     const isB = !tr.excluded && bestV !== null && typeof v === "number" && Math.abs(v - bestV) < 1e-6;
                                     const cls = tr.excluded ? "is-excluded" : tr.flagReason === "outlier" ? "is-outlier" : isB ? "is-best" : "";
                                     return `
                                       <button type="button" class="eze-trial-pill ${cls}" data-tmtogtr="${esc(tr.trialId)}" data-ridx="${rIdx}" data-act="${esc(act.activityTitle)}">
-                                        ${fmt}${lowBetter ? "s" : ""}${isB ? " ★" : ""}
+                                        ${fmt}${typeof v === "number" ? unitSuf : ""}${isB ? " ★" : ""}
                                       </button>
                                     `;
                                   }).join("")}
@@ -1617,7 +1641,7 @@ export function renderTeamsFloorView({
         if (dz) {
           dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("is-dragover"); };
           dz.ondragleave = () => dz.classList.remove("is-dragover");
-          dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleResFiles(e.dataTransfer?.files); };
+          dz.ondrop = async (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); const dropped = await extractDroppedFilesFromDataTransfer(e.dataTransfer); await handleResFiles(dropped); };
         }
 
         if (teamBatchParsed) {
@@ -1629,6 +1653,13 @@ export function renderTeamsFloorView({
           if (eqInp) eqInp.onchange = (e) => { teamBatchEquipName = e.target.value.trim(); };
           const sxSel = container.querySelector("#tmEzeNewSexSel");
           if (sxSel) sxSel.onchange = (e) => { teamBatchNewSex = e.target.value; };
+          const tmShowAllChk = container.querySelector("#tmEzeShowAllCenterChk");
+          if (tmShowAllChk) {
+            tmShowAllChk.onchange = () => {
+              teamBatchShowAllCenterAthletes = tmShowAllChk.checked;
+              rerenderSelf();
+            };
+          }
 
           container.querySelectorAll("[data-tmezedate]").forEach((btn) => {
             btn.onclick = () => {

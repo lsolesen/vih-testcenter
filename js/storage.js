@@ -1,7 +1,10 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=43";
+import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=46";
 
 export const STORAGE_KEY = "force_lab_state_v1";
+export const APP_ID = "vih-kraft-test-lab";
+export const APP_NAME = "Kraft & Test-Lab";
+export const SCHEMA_VERSION = 1;
 
 export const STATIC_DEFAULT_LOGO_CANDIDATES = [
   "./assets/logo.png",
@@ -1365,6 +1368,8 @@ export function buildSeedAthletes(labSettings = DEFAULT_LAB_SETTINGS) {
 }
 
 export function ensureLabSettings(state) {
+  state.appId = APP_ID;
+  state.schemaVersion = SCHEMA_VERSION;
   if (!state.labSettings) {
     state.labSettings = JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS));
   } else {
@@ -1712,6 +1717,8 @@ function buildCompactLocalStoragePointer(stateObj) {
       slimSettings.branding = { ...slimSettings.branding, customLogoDataUrl: "" };
     }
     const slim = {
+      appId: APP_ID,
+      schemaVersion: SCHEMA_VERSION,
       activeAthleteId: stateObj.activeAthleteId || null,
       activeTestId: stateObj.activeTestId || null,
       labSettings: slimSettings,
@@ -2632,4 +2639,211 @@ export function getTestQcEntry(ath, testId, labSettingsOrTeams = null) {
   if (!ath || !testId) return null;
   const all = evaluateAthleteQcAnomalies(ath, labSettingsOrTeams);
   return all.find((x) => x.test.id === testId) || null;
+}
+
+
+// ==================== APP-ID & SCHEMA-VERSION SIKRING VED JSON EKSPORT / IMPORT ====================
+export function summarizeBackupJson(obj) {
+  const athletes = Array.isArray(obj?.athletes) ? obj.athletes : [];
+  const teams = Array.isArray(obj?.labSettings?.teams) ? obj.labSettings.teams : [];
+  let testsCount = 0;
+  let acpCurvesCount = 0;
+  for (const a of athletes) {
+    const tList = Array.isArray(a?.tests) ? a.tests : [];
+    testsCount += tList.length;
+    for (const t of tList) {
+      for (const bucket of Object.values(t?.trialsByModule || {})) {
+        if (Array.isArray(bucket?.trials)) {
+          acpCurvesCount += bucket.trials.length;
+        }
+      }
+    }
+  }
+  return {
+    appId: obj?.appId || obj?.meta?.appId || null,
+    appName: obj?.appName || obj?.meta?.appName || null,
+    schemaVersion: obj?.schemaVersion ?? obj?.meta?.schemaVersion ?? null,
+    appVersion: obj?.appVersion || obj?.meta?.appVersion || null,
+    exportedAt: obj?.exportedAt || obj?.meta?.exportedAt || null,
+    athletesCount: athletes.length,
+    teamsCount: teams.length,
+    testsCount,
+    acpCurvesCount
+  };
+}
+
+export function stampBackupEnvelope(stateObj, appVersion = "v46") {
+  const cleanCopy = { ...(stateObj || {}) };
+  delete cleanCopy._storedInIndexedDb;
+  delete cleanCopy._isUnsavedSeedFallback;
+  delete cleanCopy.appId;
+  delete cleanCopy.appName;
+  delete cleanCopy.schemaVersion;
+  delete cleanCopy.appVersion;
+  delete cleanCopy.exportedAt;
+
+  return {
+    appId: APP_ID,
+    appName: APP_NAME,
+    schemaVersion: SCHEMA_VERSION,
+    appVersion,
+    exportedAt: new Date().toISOString(),
+    ...cleanCopy
+  };
+}
+
+export function validateIncomingBackupJson(incoming) {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+    return {
+      ok: false,
+      reason: "Filen er ikke et gyldigt JSON-backupobjekt (forventede et objekt i roden)."
+    };
+  }
+
+  // 1. Eksplicit appId-lås: afvis øjeblikkeligt filer stemplet af en anden app
+  const incomingAppId =
+    incoming.appId ||
+    incoming.meta?.appId ||
+    incoming.app?.id ||
+    incoming.applicationId ||
+    incoming.sourceApp ||
+    null;
+  const incomingAppName =
+    incoming.appName ||
+    incoming.meta?.appName ||
+    incoming.app?.name ||
+    null;
+
+  if (incomingAppId !== null && String(incomingAppId).trim() !== APP_ID) {
+    return {
+      ok: false,
+      reason:
+        `Forkert app! Denne JSON-fil kommer fra "${incomingAppName || incomingAppId}" ` +
+        `(appId: "${incomingAppId}") — ikke ${APP_NAME} (kræver appId: "${APP_ID}").`
+    };
+  }
+
+  // 2. Skemaversion-lås: afvis ukendte eller nyere inkompatible versioner
+  const rawSchemaVer = incoming.schemaVersion ?? incoming.meta?.schemaVersion ?? null;
+  if (rawSchemaVer !== null && rawSchemaVer !== undefined) {
+    const ver = Number(rawSchemaVer);
+    if (!Number.isInteger(ver) || ver < 1) {
+      return {
+        ok: false,
+        reason: `Ugyldig schemaVersion i filen ("${rawSchemaVer}").`
+      };
+    }
+    if (ver > SCHEMA_VERSION) {
+      return {
+        ok: false,
+        reason:
+          `Backupfilen bruger schemaVersion ${ver}, men denne version af ${APP_NAME} understøtter kun op til schemaVersion ${SCHEMA_VERSION}. ` +
+          `Opdatér appen før du indlæser denne fil.`
+      };
+    }
+  }
+
+  // 3. Strukturelt skema-tjek på indholdet (fanger også JSON-filer fra lignende apps uden appId!)
+  if (!Array.isArray(incoming.athletes)) {
+    const foreignKeys = Object.keys(incoming).slice(0, 8).join(", ");
+    return {
+      ok: false,
+      reason:
+        `Filen mangler "athletes"-listen og stammer sandsynligvis fra en anden app ` +
+        `(fundne nøgler i roden: ${foreignKeys || "ingen"}).`
+    };
+  }
+
+  for (let i = 0; i < incoming.athletes.length; i++) {
+    const a = incoming.athletes[i];
+    if (
+      !a ||
+      typeof a !== "object" ||
+      !a.profile ||
+      typeof a.profile !== "object" ||
+      typeof a.profile.name !== "string" ||
+      !Array.isArray(a.tests)
+    ) {
+      return {
+        ok: false,
+        reason:
+          `Udøver #${i + 1} i filen matcher ikke ${APP_NAME}-skemaet (hver person skal have "profile.name" og et "tests"-array). ` +
+          `Filen kommer sandsynligvis fra en anden lignende app.`
+      };
+    }
+    for (let j = 0; j < a.tests.length; j++) {
+      const t = a.tests[j];
+      if (!t || typeof t !== "object" || Array.isArray(t)) {
+        return {
+          ok: false,
+          reason: `Test #${j + 1} på "${a.profile.name}" har ugyldigt format.`
+        };
+      }
+    }
+  }
+
+  const knownModIds = new Set(BUILTIN_TEST_MODULES.map((m) => m.id));
+  ["strength_pull", "agility_single", "agility_5105", "sj_mat", "dj_mat"].forEach((k) => knownModIds.add(k));
+  const knownMetricKeys = new Set();
+  for (const m of BUILTIN_TEST_MODULES) {
+    for (const f of m.fields || []) knownMetricKeys.add(f.key);
+  }
+
+  // 4. Hvis filen er fra før appId blev indført, kræv strengt Kraft & Test-Lab-fingeraftryk
+  if (!incomingAppId) {
+    const ls = incoming.labSettings;
+    const hasLabSettingsShape =
+      Boolean(ls && typeof ls === "object" && !Array.isArray(ls)) &&
+      (Array.isArray(ls.disciplines) || Array.isArray(ls.teams) || Array.isArray(ls.knownCategories));
+
+    if (!hasLabSettingsShape) {
+      return {
+        ok: false,
+        reason:
+          `Filen mangler både appId ("${APP_ID}") og "labSettings" fra ${APP_NAME}. ` +
+          `Importen blev afvist for at forhindre sammenblanding af data fra en anden app.`
+      };
+    }
+
+    const customModIds = new Set(
+      Array.isArray(ls.customTestModules) ? ls.customTestModules.map((m) => m?.id).filter(Boolean) : []
+    );
+    const isKnownMod = (id) => knownModIds.has(id) || customModIds.has(id);
+
+    const hasDiscFingerprint =
+      Array.isArray(ls.disciplines) &&
+      ls.disciplines.some((d) => Array.isArray(d?.defaultModules) && d.defaultModules.some(isKnownMod));
+
+    const hasTestFingerprint = incoming.athletes.some((a) =>
+      (a.tests || []).some((t) =>
+        (Array.isArray(t.activeModules) && t.activeModules.some(isKnownMod)) ||
+        (t.metrics && typeof t.metrics === "object" && Object.keys(t.metrics).some((k) => knownMetricKeys.has(k) || k.startsWith("jr_"))) ||
+        (t.trialsByModule && typeof t.trialsByModule === "object" && Object.keys(t.trialsByModule).some(isKnownMod))
+      )
+    );
+
+    const hasTotalTests = incoming.athletes.some((a) => (a.tests || []).length > 0);
+    if (!hasDiscFingerprint && (!hasTestFingerprint && hasTotalTests)) {
+      return {
+        ok: false,
+        reason:
+          `Filen mangler appId ("${APP_ID}") og indeholder ingen genkendelige testmoduler eller målinger fra ${APP_NAME}. ` +
+          `Importen blev blokeret.`
+      };
+    }
+
+    return {
+      ok: true,
+      isLegacyUnstamped: true,
+      schemaVersion: 1,
+      summary: summarizeBackupJson(incoming)
+    };
+  }
+
+  return {
+    ok: true,
+    isLegacyUnstamped: false,
+    schemaVersion: Number(rawSchemaVer ?? 1),
+    summary: summarizeBackupJson(incoming)
+  };
 }

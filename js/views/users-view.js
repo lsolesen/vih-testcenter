@@ -2,8 +2,8 @@
 // - Filter på Hold, Kategori (fx Højskoleelev / Efterskoleelev), Køn & Søg
 // - Rigtige Hold/Tag-chips med × og "+ Hold ▾" popover-vælger (aldrig afskårne tekstbokse!)
 // - Fungerende "← Tilbage til Hold"-knap + genvej til at importere deltagere på holdet
-import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=43";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
+import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=46";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
 
 let showArchivedMode = false;
 let userSearch = "";

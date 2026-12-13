@@ -21,21 +21,24 @@ import {
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle,
   uid
-} from "../storage.js?v=43";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=43";
-import { attachDragSort } from "../dnd-sortable.js?v=43";
-import { openForcePlateLiveArena } from "../forceplate-live.js?v=43";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=43";
-import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=43";
+} from "../storage.js?v=46";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
+import { attachDragSort } from "../dnd-sortable.js?v=46";
+import { openForcePlateLiveArena } from "../forceplate-live.js?v=46";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=46";
+import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=46";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
+  parseTeamAcpBatchFiles,
+  isAcpFileList,
+  extractDroppedFilesFromDataTransfer,
   rebuildFilteredImportView,
   buildSprintSplitsForModule,
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
   findTeamMergeSuggestions
-} from "../ezejump-importer.js?v=43";
+} from "../ezejump-importer.js?v=46";
 
 let filterTeamCat = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let filterDiscId = "";
@@ -95,6 +98,7 @@ let confirmingDeleteRound = false;
 
 // EzeJump / CSV Batch Import state
 let showBatchImportDrawer = false;
+let batchImportShowAllCenterAthletes = false;
 let batchImportParsed = null;
 let batchImportFileName = "";
 let batchImportRoundLabel = "";
@@ -436,9 +440,15 @@ export function renderTestsHubView({
   const derivedFields = activeMod ? (activeMod.fields || []).filter((f) => f.derived) : [];
   const useMultiTrialFloorCols = Boolean(activeMod?.multiTrialScalar && editFields.length === 1 && !activeMod?.isYoyoCard);
 
-  // Build list of other non-team athletes for fallback matching dropdown
+  // Build list of other non-team athletes ONLY when user explicitly toggles cross-team search (or if a specific row matched someone outside the team)
   const teamMemberIdSet = new Set(teamMembers.map((tm) => tm.id));
-  const otherCenterAthletes = showBatchImportDrawer ? (state.athletes || []).filter((a) => !a.profile?.archived && !teamMemberIdSet.has(a.id)) : [];
+  const allOtherCenterAthletes = showBatchImportDrawer
+    ? (state.athletes || [])
+        .filter((a) => !a.profile?.archived && a.profile?.category !== "Eksempel" && !teamMemberIdSet.has(a.id))
+        .sort((a, b) => String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da"))
+    : [];
+  const otherCenterById = new Map(allOtherCenterAthletes.map((a) => [a.id, a]));
+  const sortedTeamMembers = [...teamMembers].sort((a, b) => String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da"));
 
   container.innerHTML = `
     <!-- Sticky Top Filter Bar: Two-Stage Tests Overview vs Opened Test Round -->
@@ -770,14 +780,22 @@ export function renderTestsHubView({
             <div class="mb-12">
               <div class="flex-between mb-6" style="gap:8px;flex-wrap:wrap;">
                 <div style="font-size:11.5px;font-weight:800;text-transform:uppercase;color:#0f5c8a;">
-                  2. Navne-kobling (${p.athletes.length} personer i filen) — klik på et enkelt hop for at slå fejlhop til/fra:
+                  2. Navne-kobling (${p.athletes.length} personer i filen) — klik på et enkelt forsøg for at slå fejlforsøg til/fra:
                 </div>
-                <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                  ${cntId ? `<span class="eze-match-badge m-id">🔗 ${cntId} ID-match</span>` : ""}
-                  ${cntEx ? `<span class="eze-match-badge m-exact">✓ ${cntEx} Eksakt</span>` : ""}
-                  ${cntFz ? `<span class="eze-match-badge m-fuzzy">⚡ ${cntFz} Foreslået</span>` : ""}
-                  ${cntAmb ? `<span class="eze-match-badge m-ambiguous">⚠️ ${cntAmb} Tjek navn</span>` : ""}
-                  ${cntNew ? `<span class="eze-match-badge m-new">➕ ${cntNew} Oprettes som nye</span>` : ""}
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  ${allOtherCenterAthletes.length ? `
+                    <label class="checkbox-inline" style="font-size:11.5px;font-weight:700;color:#475569;" title="Som standard vises kun holdets egne ${sortedTeamMembers.length} spillere i dropdown-listen, så du slipper for at scrolle gennem ${allOtherCenterAthletes.length} udøvere fra andre årgange.">
+                      <input type="checkbox" id="ezeShowAllCenterChk" ${batchImportShowAllCenterAthletes ? "checked" : ""} />
+                      <span>Vis også andre hold i dropdown (${allOtherCenterAthletes.length})</span>
+                    </label>
+                  ` : ""}
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    ${cntId ? `<span class="eze-match-badge m-id">🔗 ${cntId} ID-match</span>` : ""}
+                    ${cntEx ? `<span class="eze-match-badge m-exact">✓ ${cntEx} Eksakt</span>` : ""}
+                    ${cntFz ? `<span class="eze-match-badge m-fuzzy">⚡ ${cntFz} Foreslået</span>` : ""}
+                    ${cntAmb ? `<span class="eze-match-badge m-ambiguous">⚠️ ${cntAmb} Tjek navn</span>` : ""}
+                    ${cntNew ? `<span class="eze-match-badge m-new">➕ ${cntNew} Oprettes som nye</span>` : ""}
+                  </div>
                 </div>
               </div>
 
@@ -811,18 +829,28 @@ export function renderTestsHubView({
                             <select class="select-input eze-ath-target-sel" data-ridx="${rIdx}" style="height:30px;font-size:12px;font-weight:700;">
                               <option value="__create_new__" ${imp.matchedAthleteId === "__create_new__" ? "selected" : ""}>➕ Opret som ny på holdet</option>
                               <option value="__skip__" ${imp.matchedAthleteId === "__skip__" ? "selected" : ""}>🚫 Spring over (importér ikke)</option>
-                              ${teamMembers.length ? `
-                                <optgroup label="🏟️ Eksisterende på ${esc(activeTeam?.name || "holdet")}">
-                                  ${teamMembers.map((tmAth) => `
+                              ${sortedTeamMembers.length ? `
+                                <optgroup label="🏟️ Spillere på ${esc(activeTeam?.name || "holdet")} (${sortedTeamMembers.length})">
+                                  ${sortedTeamMembers.map((tmAth) => `
                                     <option value="${esc(tmAth.id)}" ${imp.matchedAthleteId === tmAth.id ? "selected" : ""}>
                                       👤 ${esc(tmAth.profile?.name)}
                                     </option>
                                   `).join("")}
                                 </optgroup>
                               ` : ""}
-                              ${otherCenterAthletes.length ? `
-                                <optgroup label="Øvrige udøvere i testcentret">
-                                  ${otherCenterAthletes.map((oAth) => `
+                              ${!batchImportShowAllCenterAthletes && otherCenterById.has(imp.matchedAthleteId) ? (() => {
+                                const oAth = otherCenterById.get(imp.matchedAthleteId);
+                                return `
+                                  <optgroup label="Valgt fra andet hold">
+                                    <option value="${esc(oAth.id)}" selected>
+                                      ${esc(oAth.profile?.name)} (${esc(oAth.profile?.groupTag || "intet hold")})
+                                    </option>
+                                  </optgroup>
+                                `;
+                              })() : ""}
+                              ${batchImportShowAllCenterAthletes && allOtherCenterAthletes.length ? `
+                                <optgroup label="Øvrige udøvere i testcentret (${allOtherCenterAthletes.length})">
+                                  ${allOtherCenterAthletes.map((oAth) => `
                                     <option value="${esc(oAth.id)}" ${imp.matchedAthleteId === oAth.id ? "selected" : ""}>
                                       ${esc(oAth.profile?.name)} (${esc(oAth.profile?.groupTag || "intet hold")})
                                     </option>
@@ -1706,7 +1734,7 @@ export function renderTestsHubView({
     if (dz) {
       dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("is-dragover"); };
       dz.ondragleave = () => dz.classList.remove("is-dragover");
-      dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); handleBatchFiles(e.dataTransfer?.files); };
+      dz.ondrop = async (e) => { e.preventDefault(); dz.classList.remove("is-dragover"); const dropped = await extractDroppedFilesFromDataTransfer(e.dataTransfer); await handleBatchFiles(dropped); };
     }
 
     if (batchImportParsed) {
@@ -1717,6 +1745,13 @@ export function renderTestsHubView({
       container.querySelector("#ezeEquipInp").onchange = (e) => { batchImportEquipName = e.target.value.trim(); };
       const nsEl = container.querySelector("#ezeNewSexSel");
       if (nsEl) nsEl.onchange = (e) => { batchImportNewSex = e.target.value; };
+      const showAllChk = container.querySelector("#ezeShowAllCenterChk");
+      if (showAllChk) {
+        showAllChk.onchange = () => {
+          batchImportShowAllCenterAthletes = showAllChk.checked;
+          rerenderSelf();
+        };
+      }
 
       // Date pill selection & Single-round vs Multi-round mode
       container.querySelectorAll("[data-ezedate]").forEach((btn) => {

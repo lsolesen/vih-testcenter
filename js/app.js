@@ -1,6 +1,12 @@
 // js/app.js — Hovedcontroller til Kraft & Test-Lab (PWA, Local-First + Multi-Window Sync, Firestore force_workspaces & iPad QR)
 import {
   STORAGE_KEY,
+  APP_ID,
+  APP_NAME,
+  SCHEMA_VERSION,
+  stampBackupEnvelope,
+  validateIncomingBackupJson,
+  summarizeBackupJson,
   STATIC_DEFAULT_LOGO_CANDIDATES,
   loadState,
   readStateFromIndexedDb,
@@ -22,8 +28,8 @@ import {
   upsertPlannedRoundOnTeam,
   syncTeamPlannedRoundsForAllTags,
   uid
-} from "./storage.js?v=43";
-import { installGlobalFocusGuard } from "./focus-guard.js?v=43";
+} from "./storage.js?v=46";
+import { installGlobalFocusGuard } from "./focus-guard.js?v=46";
 import {
   loadCloudConfig,
   saveCloudConfig,
@@ -38,24 +44,24 @@ import {
   unmarkAthleteDeleted,
   signInWithGoogle,
   signOutFromGoogle
-} from "./cloud-sync.js?v=43";
+} from "./cloud-sync.js?v=46";
 import {
   isIpadHelperMode,
   initIpadHelperMode,
   openHostIpadQrModal,
   cleanupExpiredLiveCaptures,
   buildFirestoreSecurityRulesSnippet
-} from "./ipad-helper.js?v=43";
+} from "./ipad-helper.js?v=46";
 
-import { renderDataView } from "./views/data-view.js?v=43";
-import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=43";
-import { renderProfileView } from "./views/profile-view.js?v=43";
-import { renderOverviewReportView } from "./views/overview-report-view.js?v=43";
-import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=43";
-import { mergeAthletesInState } from "./ezejump-importer.js?v=43";
-import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=43";
-import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=43";
-import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=43";
+import { renderDataView } from "./views/data-view.js?v=46";
+import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=46";
+import { renderProfileView } from "./views/profile-view.js?v=46";
+import { renderOverviewReportView } from "./views/overview-report-view.js?v=46";
+import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=46";
+import { mergeAthletesInState } from "./ezejump-importer.js?v=46";
+import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=46";
+import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=46";
+import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=46";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -792,9 +798,10 @@ function setupSettingsAndCloudModal() {
     };
   }
 
-  // Backup JSON Export / Import / Reset
+  // Backup JSON Export / Import / Reset (med appId & schemaVersion sikring)
   document.getElementById("exportJsonBtn").onclick = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const payload = stampBackupEnvelope(state, CURRENT_APP_VERSION);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `kraft-test-lab-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -805,7 +812,42 @@ function setupSettingsAndCloudModal() {
     if (!file) return;
     try {
       const incoming = JSON.parse(await file.text());
+      const check = validateIncomingBackupJson(incoming);
+      if (!check.ok) {
+        alert(`⛔ Import blokeret!\n\n${check.reason}`);
+        e.target.value = "";
+        return;
+      }
+
+      const sum = check.summary || summarizeBackupJson(incoming);
       const merge = document.getElementById("mergeImportCheckbox").checked;
+
+      if (check.isLegacyUnstamped) {
+        const okLegacy = confirm(
+          `⚠️ Ældre JSON-backup uden appId-stempel registreret:\n` +
+          `• Fil: ${file.name}\n` +
+          `• Indhold: ${sum.athletesCount} personer · ${sum.teamsCount} hold · ${sum.testsCount} testrunder · ${sum.acpCurvesCount} kraftkurver\n\n` +
+          `Strukturen matcher ${APP_NAME} og opgraderes automatisk til appId "${APP_ID}" (schema v${SCHEMA_VERSION}).\n` +
+          `Vil du fortsætte (${merge ? "Flet med eksisterende" : "Erstat hele lokal database"})?`
+        );
+        if (!okLegacy) {
+          e.target.value = "";
+          return;
+        }
+      } else if (!merge) {
+        const expLabel = sum.exportedAt ? new Date(sum.exportedAt).toLocaleString("da-DK") : "ukendt tidspunkt";
+        const okReplace = confirm(
+          `Erstat lokal database med JSON-backup?\n\n` +
+          `• App-ID: ${sum.appId} (schema v${check.schemaVersion}${sum.appVersion ? `, ${sum.appVersion}` : ""})\n` +
+          `• Eksporteret: ${expLabel}\n` +
+          `• Indhold: ${sum.athletesCount} personer · ${sum.teamsCount} hold · ${sum.testsCount} testrunder · ${sum.acpCurvesCount} kraftkurver`
+        );
+        if (!okReplace) {
+          e.target.value = "";
+          return;
+        }
+      }
+
       if (!merge) {
         delete incoming._storedInIndexedDb;
         delete incoming._isUnsavedSeedFallback;
@@ -814,26 +856,37 @@ function setupSettingsAndCloudModal() {
           if (ath?.id) unmarkAthleteDeleted(ath.id);
         }
         const savedOk = await flushSaveStateNow(state);
+        const afterSum = summarizeBackupJson(state);
         renderApp();
         queueCloudSync({ athletes: state.athletes || [], syncMeta: true, state });
         if (!savedOk) {
           alert("⚠️ Data er indlæst i hukommelsen, men browseren blokerede skrivning til IndexedDB.");
         } else {
-          alert(`✓ JSON-backup indlæst direkte i IndexedDB (erstattede lokal database — ${(state.athletes || []).length} personer).`);
+          alert(
+            `✓ JSON-backup indlæst i IndexedDB (erstattede lokal database)!\n` +
+            `• App-ID: ${APP_ID} (schema v${SCHEMA_VERSION})\n` +
+            `• Personer indlæst: ${afterSum.athletesCount}\n` +
+            `• Hold: ${afterSum.teamsCount}\n` +
+            `• Testrunder i alt: ${afterSum.testsCount}\n` +
+            `• Kraftkurver (.acp): ${afterSum.acpCurvesCount}`
+          );
         }
       } else {
         const stats = mergeIncomingJsonIntoState(state, incoming);
         ensureLabSettings(state);
         const savedOk = await flushSaveStateNow(state);
+        const afterSum = summarizeBackupJson(state);
         renderApp();
         queueCloudSync({ athletes: stats.touchedAthletes || [], syncMeta: true, state });
         alert(
           `✓ Fletning gennemført${savedOk ? " (gemt i IndexedDB)" : " (⚠️ IndexedDB-skrivning fejlede)"}!\n` +
+          `• App-ID: ${APP_ID} (schema v${SCHEMA_VERSION})\n` +
           `• Nye personer: ${stats.athletesAdded}\n` +
           `• Eksisterende personer opdateret: ${stats.athletesMerged}\n` +
           `• Nye testrunder tilføjet: ${stats.testsAdded}\n` +
           `• Eksisterende testrunder flettet: ${stats.testsMerged}` +
-          (stats.teamsAdded ? `\n• Nye hold tilføjet: ${stats.teamsAdded}` : "")
+          (stats.teamsAdded ? `\n• Nye hold tilføjet: ${stats.teamsAdded}` : "") +
+          `\n• Total i database nu: ${afterSum.athletesCount} personer · ${afterSum.testsCount} testrunder · ${afterSum.acpCurvesCount} kraftkurver`
         );
       }
       e.target.value = "";
@@ -1088,6 +1141,10 @@ async function bootCloud() {
   await initCloudSync({
     getCurrentLocalState: () => state,
     onRemoteMetaMerge: (meta) => {
+      if (meta?.appId && meta.appId !== APP_ID) {
+        console.warn(`Ignorerer fremmed Firebase workspace-meta (appId="${meta.appId}", forventede "${APP_ID}").`);
+        return;
+      }
       let changed = false;
       if (Array.isArray(meta.deletedIds?.athletes)) {
         const delSet = new Set(meta.deletedIds.athletes.map(String));
@@ -1170,7 +1227,7 @@ async function bootCloud() {
   cleanupExpiredLiveCaptures();
 }
 
-const CURRENT_APP_VERSION = "v43";
+const CURRENT_APP_VERSION = "v46";
 
 function showTemporaryAppToast(htmlMsg, { bg = "#0f1d2d", border = "#22c55e", durationMs = 5200 } = {}) {
   const existing = document.getElementById("appConfirmToast");
@@ -1277,7 +1334,7 @@ function registerPwaServiceWorker() {
   }
 
   if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-  navigator.serviceWorker.register("./sw.js?v=43", { updateViaCache: "none" }).then((reg) => {
+  navigator.serviceWorker.register("./sw.js?v=46", { updateViaCache: "none" }).then((reg) => {
     reg.update().catch(() => {});
     const showUpdateToast = () => {
       if (document.getElementById("pwaUpdateToast")) return;

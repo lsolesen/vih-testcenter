@@ -2,13 +2,13 @@
 // 1. Hold- & Disciplin-sammenligning (Test A vs. Test B, Gennemsnit ± SD, Median, Parret Fremgang & Effektstørrelse Cohen's d, Spaghetti-udviklingskurve, Absolut & Relativt Podium + Komplet Sammenlignings-Matrix med CSV/Excel-eksport!)
 // 2. Tværgående Ranglister & Interaktivt Scatterplot (med disciplin- og holdfilter!)
 // 3. "🔬 Udstyr" (Udstyr, Tester-overblik & Outlier-kvalitetstjek)
-import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=43";
+import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=46";
 import {
   renderScatterPlotSvg,
   renderTeamTrajectorySvg,
   renderTeamImprovementBarsSvg,
   renderDistributionBellSvg
-} from "../charts-svg.js?v=43";
+} from "../charts-svg.js?v=46";
 
 let labMode = "cross"; // 'cross' | 'qc'
 let crossSubTab = "team_compare"; // 'team_compare' | 'leaderboards_scatter'

@@ -1,5 +1,5 @@
 // js/charts-svg.js — Biomekaniske SVG-grafer med visuelle analyse-streger (IMTP RFD, CMJ faser, DJ kontakt/svæv), Sparklines & Scatterplots
-import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=43";
+import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=46";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");

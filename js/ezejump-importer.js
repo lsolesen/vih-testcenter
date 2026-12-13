@@ -9,14 +9,14 @@ import {
   upsertPlannedRoundOnTeam,
   recomputeTestSessionMetrics,
   uid
-} from "./storage.js?v=43";
+} from "./storage.js?v=46";
 import {
   parseAcpFileText,
   encodeCompactSeries,
   analyzeForceTrial,
   validateAcpForTargetModule,
   extractCleanAthleteNameFromAcp
-} from "./acp-parser.js?v=43";
+} from "./acp-parser.js?v=46";
 
 // ==================== CSV / MATRIX PARSING ====================
 export function parseDelimitedCsvMatrix(rawText) {
@@ -124,6 +124,16 @@ export function stripAlphabeticalOrderPrefix(nameStr) {
   return m ? m[2].trim() : s;
 }
 
+function foldAsciiLetters(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/æ/g, "ae")
+    .replace(/ø/g, "oe")
+    .replace(/å/g, "aa")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
 export function computeNameMatchScore(importedCleanName, importedRawName, candidateAth, onActiveTeam = true) {
   const candName = candidateAth?.profile?.name || "";
   const candNorm = normName(candName);
@@ -142,38 +152,141 @@ export function computeNameMatchScore(importedCleanName, importedRawName, candid
   const impTokens = impNorm.split(" ").filter(Boolean);
   const candTokens = candNorm.split(" ").filter(Boolean);
 
-  const allTokensContained = impTokens.every((it) =>
-    candTokens.some((ct) => ct === it || (it.length >= 4 && ct.startsWith(it)))
+  const firstFoldImp = foldAsciiLetters(impTokens[0] || "");
+  const firstFoldCand = foldAsciiLetters(candTokens[0] || "");
+  const firstTokenExact = Boolean(impTokens[0] && candTokens[0] && (candTokens[0] === impTokens[0] || firstFoldCand === firstFoldImp));
+  const firstTokenMatches = Boolean(
+    firstTokenExact ||
+    (impTokens[0] && candTokens[0] && impTokens[0].length >= 3 && candTokens[0][0] === impTokens[0][0] && diceSimilarity(firstFoldImp, firstFoldCand) >= 0.80)
   );
-  const firstTokenMatches = impTokens[0] && candTokens[0] && (
-    candTokens[0] === impTokens[0] ||
-    (impTokens[0].length >= 4 && diceSimilarity(impTokens[0], candTokens[0]) >= 0.85)
+
+  // Tjek fornavn + mellem-/efternavns-initialer (f.eks. "Camilla LP" -> "Camilla Lundgaard Petersen",
+  // "Kirstine MSS" -> "Kirstine Mette Schnell Svanhede", "Karoline PH" -> "Karoline Hammond Petz", "Mathilde P" -> "Mathilde ... Pedersen")
+  if (firstTokenMatches && impTokens.length >= 2 && candTokens.length >= 2) {
+    const restImpTokens = impTokens.slice(1);
+    const restCandTokens = candTokens.slice(1);
+    const restImpJoined = restImpTokens.join("");
+    const candInitials = restCandTokens.map((t) => t[0]).join("");
+    const candFoldInitials = restCandTokens.map((t) => foldAsciiLetters(t)[0] || "").join("");
+
+    // Alle øvrige tokens i importen er korte initial-grupper (f.eks. ["lp"], ["b", "j"], ["mss"], ["t"])
+    const looksLikeInitials =
+      restImpJoined.length >= 1 &&
+      restImpJoined.length <= 5 &&
+      restImpTokens.every((t) => t.length <= 4) &&
+      !restCandTokens.some((ct) => ct === restImpJoined && restImpJoined.length >= 4);
+
+    if (looksLikeInitials) {
+      const initMatchExact =
+        candInitials === restImpJoined ||
+        candFoldInitials === foldAsciiLetters(restImpJoined);
+
+      if (initMatchExact) {
+        const base = firstTokenExact ? 0.975 : 0.93;
+        return {
+          score: onActiveTeam ? base : base - 0.16,
+          kind: "initials_exact",
+          reason: `Fornavn + initialer (${restImpJoined.toUpperCase()}) matcher`
+        };
+      }
+
+      // Efternavns-initial alene (f.eks. "Mathilde P" -> "Mathilde Sofie Ernst Pedersen", "Flora T" -> "Flora Bøhild Thomsen")
+      if (restImpJoined.length === 1) {
+        const ch = foldAsciiLetters(restImpJoined);
+        const lastCh = foldAsciiLetters(restCandTokens[restCandTokens.length - 1])[0];
+        const anyCh = restCandTokens.some((t) => foldAsciiLetters(t)[0] === ch);
+        if (lastCh === ch) {
+          const base = firstTokenExact ? 0.955 : 0.90;
+          return {
+            score: onActiveTeam ? base : base - 0.16,
+            kind: "last_initial",
+            reason: `Fornavn + efternavns-initial (${restImpJoined.toUpperCase()}) matcher`
+          };
+        }
+        if (anyCh) {
+          const base = firstTokenExact ? 0.92 : 0.87;
+          return {
+            score: onActiveTeam ? base : base - 0.16,
+            kind: "mid_initial",
+            reason: `Fornavn + mellemnavns-initial (${restImpJoined.toUpperCase()}) matcher`
+          };
+        }
+      } else {
+        // Byt rundt eller delmængde af initialer (f.eks. "Karoline PH" vs "Karoline Hammond Petz" -> HP vs PH)
+        const impChars = foldAsciiLetters(restImpJoined).split("");
+        const candChars = candFoldInitials.split("");
+        const sortedSame =
+          impChars.length === candChars.length &&
+          impChars.slice().sort().join("") === candChars.slice().sort().join("");
+
+        if (sortedSame) {
+          const base = firstTokenExact ? 0.95 : 0.90;
+          return {
+            score: onActiveTeam ? base : base - 0.16,
+            kind: "initials_swapped",
+            reason: `Fornavn + initialer (${restImpJoined.toUpperCase()}) matcher`
+          };
+        }
+
+        // Ordnet delmængde af initialer (f.eks. 2 af 3 initialer matcher i rækkefølge)
+        let cPos = 0;
+        let orderedHits = 0;
+        for (const ic of impChars) {
+          while (cPos < candChars.length && candChars[cPos] !== ic) cPos++;
+          if (cPos < candChars.length) {
+            orderedHits++;
+            cPos++;
+          }
+        }
+        if (orderedHits === impChars.length && impChars.length >= 2) {
+          const base = firstTokenExact ? 0.94 : 0.89;
+          return {
+            score: onActiveTeam ? base : base - 0.16,
+            kind: "initials_subset",
+            reason: `Fornavn + initialer (${restImpJoined.toUpperCase()}) matcher`
+          };
+        }
+      }
+    }
+  }
+
+  const allTokensContained = impTokens.every((it) =>
+    candTokens.some((ct) =>
+      ct === it ||
+      foldAsciiLetters(ct) === foldAsciiLetters(it) ||
+      (it.length >= 3 && (ct.startsWith(it) || foldAsciiLetters(ct).startsWith(foldAsciiLetters(it))))
+    )
   );
 
   if (allTokensContained && firstTokenMatches) {
-    const score = impTokens.length >= 2 ? 0.93 : 0.86;
+    const score = impTokens.length >= 2 ? 0.95 : 0.86;
     return {
-      score: onActiveTeam ? score : score - 0.12,
+      score: onActiveTeam ? score : score - 0.15,
       kind: impTokens.length >= 2 ? "partial_full" : "first_name",
-      reason: impTokens.length >= 2 ? "Delnavn matcher" : "Fornavn matcher"
+      reason: impTokens.length >= 2 ? "Delnavn matcher på holdet" : "Fornavn matcher"
     };
   }
 
   const reverseContained = candTokens.every((ct) =>
-    impTokens.some((it) => it === ct || (ct.length >= 4 && it.startsWith(ct)))
+    impTokens.some((it) => ct === ct && (it === ct || (ct.length >= 4 && it.startsWith(ct))))
   );
-  if (reverseContained && firstTokenMatches) {
+  // VIGTIGT: Et kort 1-ords navn på et ANDET hold (f.eks. "Clara" på Atletik) må ALDRIG stjæle matchet fra "Clara BC" på aktivt hold!
+  if (reverseContained && firstTokenMatches && (onActiveTeam || candTokens.length >= 2)) {
     return {
-      score: onActiveTeam ? 0.87 : 0.75,
+      score: onActiveTeam ? 0.87 : 0.73,
       kind: "reverse_partial",
       reason: "Kort navn på holdet matcher"
     };
   }
 
   const fullDice = diceSimilarity(impNorm, candNorm);
-  if (fullDice >= 0.78 || (firstTokenMatches && fullDice >= 0.68)) {
+  if (fullDice >= 0.78 || (firstTokenMatches && fullDice >= 0.68 && (onActiveTeam || candTokens.length >= 2))) {
+    // Hvis vi ikke er på det aktive hold, kræv meget høj lighed (>= 86%), så korte navne fra andre årgange ikke forstyrrer!
+    if (!onActiveTeam && fullDice < 0.86) {
+      return { score: 0, kind: "none", reason: "" };
+    }
     return {
-      score: onActiveTeam ? Math.min(0.92, fullDice + 0.05) : fullDice - 0.08,
+      score: onActiveTeam ? Math.min(0.91, fullDice + 0.05) : fullDice - 0.12,
       kind: "fuzzy",
       reason: `Ligner ${Math.round(fullDice * 100)}% (stavefejl/mellemrum)`
     };
@@ -765,10 +878,18 @@ export function rebuildFilteredImportView(parsedObj, { state, team, rematchNames
 }
 
 export function matchAllImportedAthletes(importedAthletes, { state, team } = {}) {
-  const allDbAthletes = (state?.athletes || []).filter((a) => !a.profile?.archived);
-  const teamTag = (team?.tag || "").toLowerCase();
+  const allDbAthletes = (state?.athletes || []).filter((a) => !a.profile?.archived && a.profile?.category !== "Eksempel");
+  const teamTag = String(team?.tag || team?.name || "").trim().toLowerCase();
 
-  const isOnTeam = (a) => !teamTag || (a.profile?.tags || []).some((t) => t.toLowerCase() === teamTag);
+  const isOnTeam = (a) => {
+    if (!teamTag) return true;
+    const tags = Array.isArray(a.profile?.tags) ? a.profile.tags : [];
+    if (tags.some((t) => String(t || "").trim().toLowerCase() === teamTag)) return true;
+    const gt = String(a.profile?.groupTag || "").toLowerCase();
+    return gt.split(",").map((s) => s.trim()).includes(teamTag);
+  };
+  const teamPool = allDbAthletes.filter(isOnTeam);
+  const otherPool = teamTag ? allDbAthletes.filter((a) => !isOnTeam(a)) : [];
   const usedTargetIds = new Set();
 
   // Pass 1: Deterministic EzeJump UUID or Swift Speedlight ID match + Exact Name / Saved Alias match
@@ -820,41 +941,53 @@ export function matchAllImportedAthletes(importedAthletes, { state, team } = {})
     }
   }
 
-  // Pass 2: Smart Fuzzy / First-name / Typo match on remaining unmatched rows
+  // Pass 2: Smart Initials / Partial / Fuzzy match — SØG ALTID PÅ DET AKTUELLE HOLD FØRST!
   for (const imp of importedAthletes) {
     if (imp.matchedAthleteId !== "__create_new__") continue;
 
-    const candidates = [];
-    for (const cand of allDbAthletes) {
-      if (usedTargetIds.has(cand.id)) continue;
-      const dobCmp = imp.dob ? compareAthleteDobs(imp.dob, cand.profile?.dob) : { status: "none" };
-      if (dobCmp.status === "different") continue;
-      const onTm = isOnTeam(cand);
-      const res = computeNameMatchScore(imp.cleanName, imp.rawName, cand, onTm);
-      const score = dobCmp.status === "exact_match" ? Math.min(0.99, res.score + 0.08) : res.score;
-      if (score >= 0.72) {
-        candidates.push({ cand, onTm, ...res, score });
+    const collectCandidates = (pool, onTm, minScore) => {
+      const list = [];
+      for (const cand of pool) {
+        if (usedTargetIds.has(cand.id)) continue;
+        const dobCmp = imp.dob ? compareAthleteDobs(imp.dob, cand.profile?.dob) : { status: "none" };
+        if (dobCmp.status === "different") continue;
+        const res = computeNameMatchScore(imp.cleanName, imp.rawName, cand, onTm);
+        const score = dobCmp.status === "exact_match" ? Math.min(0.99, res.score + 0.08) : res.score;
+        if (score >= minScore) {
+          list.push({ cand, onTm, ...res, score });
+        }
       }
+      list.sort((a, b) => b.score - a.score);
+      return list;
+    };
+
+    // 1) Prøv først kun mod spillerne på det valgte hold (teamPool)
+    let candidates = collectCandidates(teamPool, true, 0.72);
+
+    // 2) Kun hvis der SLET INGEN kandidater er på holdet, kig efter meget stærke navnematch (>= 0.88) på andre hold
+    if (!candidates.length && otherPool.length) {
+      candidates = collectCandidates(otherPool, false, 0.88);
     }
-    candidates.sort((a, b) => b.score - a.score);
 
     if (candidates.length === 1) {
       const hit = candidates[0];
+      const highConf = hit.kind === "initials_exact" || hit.kind === "partial_full" || hit.score >= 0.94;
       imp.matchedAthleteId = hit.cand.id;
-      imp.matchConfidence = "fuzzy";
-      imp.matchReason = `⚡ ${hit.reason}`;
+      imp.matchConfidence = highConf ? "exact" : "fuzzy";
+      imp.matchReason = highConf ? `✓ ${hit.reason}` : `⚡ ${hit.reason}`;
       usedTargetIds.add(hit.cand.id);
     } else if (candidates.length >= 2) {
-      if (candidates[0].score - candidates[1].score >= 0.07) {
+      if (candidates[0].score - candidates[1].score >= 0.04) {
         const hit = candidates[0];
+        const highConf = hit.kind === "initials_exact" || hit.kind === "partial_full" || hit.score >= 0.94;
         imp.matchedAthleteId = hit.cand.id;
-        imp.matchConfidence = "fuzzy";
-        imp.matchReason = `⚡ ${hit.reason}`;
+        imp.matchConfidence = highConf ? "exact" : "fuzzy";
+        imp.matchReason = highConf ? `✓ ${hit.reason}` : `⚡ ${hit.reason}`;
         usedTargetIds.add(hit.cand.id);
       } else {
         imp.matchedAthleteId = "__create_new__";
         imp.matchConfidence = "ambiguous";
-        imp.matchReason = `⚠️ Flere mulige (${candidates.slice(0, 2).map((c) => c.cand.profile.name.split(" ")[0]).join(" / ")}) — vælg manuelt`;
+        imp.matchReason = `⚠️ Flere mulige (${candidates.slice(0, 2).map((c) => c.cand.profile.name).join(" / ")}) — vælg på listen`;
       }
     }
   }
@@ -1492,6 +1625,59 @@ const ACP_KIND_META = {
 export function isAcpFileList(fileList) {
   const arr = Array.from(fileList || []);
   return arr.some((f) => /\.(acp|acp2)$/i.test(f?.name || ""));
+}
+
+// Rekursiv udpakning når brugeren trækker en hel mappe (eller undermapper) ind i dropzonen
+export async function extractDroppedFilesFromDataTransfer(dataTransfer) {
+  if (!dataTransfer) return [];
+  const directFiles = Array.from(dataTransfer.files || []);
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items
+    .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+
+  if (!entries.length || !entries.some((en) => en.isDirectory)) {
+    return directFiles;
+  }
+
+  const collected = [];
+  const readEntry = (entry) =>
+    new Promise((resolve) => {
+      if (entry.isFile) {
+        entry.file(
+          (file) => {
+            collected.push(file);
+            resolve();
+          },
+          () => resolve()
+        );
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const readAllBatches = () => {
+          reader.readEntries(
+            async (batch) => {
+              if (!batch || !batch.length) {
+                resolve();
+                return;
+              }
+              for (const child of batch) {
+                await readEntry(child);
+              }
+              readAllBatches();
+            },
+            () => resolve()
+          );
+        };
+        readAllBatches();
+      } else {
+        resolve();
+      }
+    });
+
+  for (const en of entries) {
+    await readEntry(en);
+  }
+  return collected.length ? collected : directFiles;
 }
 
 export async function parseTeamAcpBatchFiles(fileList, { state, team, existingParsed = null } = {}) {

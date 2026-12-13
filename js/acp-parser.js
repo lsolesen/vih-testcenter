@@ -929,11 +929,25 @@ export function extractCleanAthleteNameFromAcp(athleteRaw = "", fileName = "") {
     const parts = clean.split(",").map((s) => s.trim()).filter(Boolean);
     if (parts.length === 2) {
       const [p1, p2] = parts;
-      if (p2.replace(/\./g, "").length <= 1 && p1.length >= 2) {
+      const p1Clean = p1.replace(/[.\s-]+/g, "");
+      const p2NoDots = p2.replace(/\./g, "").trim();
+      const p2Compact = p2NoDots.replace(/[\s-]+/g, "");
+      // Dansk AccuPower-konvention: AccuPower har felterne "Last Name, First Name",
+      // men i Danmark tastes Fornavn næsten altid i felt 1 og Initialer/Efternavn i felt 2:
+      // f.eks. "Camilla, LP", "Clara, BC", "Kirstine, MSS", "Flora, T", "Christian, Munk", "Luna, B-J".
+      const p2IsInitials =
+        p2Compact.length <= 1 ||
+        (/^[A-ZÆØÅ]{2,4}$/.test(p2Compact) && p2NoDots === p2NoDots.toUpperCase()) ||
+        /^([A-Za-zÆØÅæøå]\s*[-.]?\s*){1,4}$/.test(p2) && p2Compact.length <= 4 && p2NoDots === p2NoDots.toUpperCase();
+      const p1IsSingleGivenName = !p1.includes(" ") && p1Clean.length >= 2;
+
+      if (p2IsInitials || p1IsSingleGivenName) {
         clean = `${p1} ${p2}`;
       } else {
         clean = `${p2} ${p1}`;
       }
+    } else if (parts.length > 2) {
+      clean = parts.join(" ");
     }
   }
   clean = clean.replace(/\s+/g, " ").trim();

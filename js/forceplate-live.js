@@ -1,12 +1,12 @@
 // js/forceplate-live.js — Kraftplatform Live-vindue & Resultat-iPad Scoreboard (v13)
 // Styrer kraftplatform-tests simpelt fra PC'en (vælg person -> åbn .acp-fil -> se kurve med streger + scoreboard)
 // og synkroniserer live til en Resultat-iPad ved platformen, hvor udøveren kan vælge sig selv, rette vægt/højde, se sit seneste resultat & kurve samt se køen af næste løftere!
-import { generateQrSvg } from "./qr-svg.js?v=43";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=43";
-import { getModuleById, recomputeTestSessionMetrics, uid } from "./storage.js?v=43";
-import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=43";
-import { renderForceCurveSvg } from "./charts-svg.js?v=43";
-import { LIVE_COLLECTION } from "./ipad-helper.js?v=43";
+import { generateQrSvg } from "./qr-svg.js?v=46";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=46";
+import { getModuleById, recomputeTestSessionMetrics, uid } from "./storage.js?v=46";
+import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=46";
+import { renderForceCurveSvg } from "./charts-svg.js?v=46";
+import { LIVE_COLLECTION } from "./ipad-helper.js?v=46";
 
 const FP_SESSIONS_KEY = "force_fp_live_sessions_v1";
 const PUBLIC_BASE_URL_KEY = "force_ipad_public_base_url";
