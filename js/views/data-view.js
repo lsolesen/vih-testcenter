@@ -15,13 +15,16 @@ import {
   COMMON_JUMP_REACH_PRESETS,
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle,
+  recordTrialTombstone,
+  recordClearedMetricStamp,
+  clearFieldTombstoneOnSet,
   uid
-} from "../storage.js?v=46";
-import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=46";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
-import { attachDragSort } from "../dnd-sortable.js?v=46";
-import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=46";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=46";
+} from "../storage.js?v=51";
+import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=51";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
+import { attachDragSort } from "../dnd-sortable.js?v=51";
+import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=51";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=51";
 
 let jrPickLegs = "both";
 let jrPickArms = "two";
@@ -836,10 +839,14 @@ export function renderDataView({
   });
   container.querySelector("#dtWeightInp").onchange = (e) => {
     test.weightKg = e.target.value === "" ? "" : Number(String(e.target.value).replace(",", "."));
+    if (test.weightKg === "") recordClearedMetricStamp(test, "weightKg");
+    else clearFieldTombstoneOnSet(test, "weightKg");
     commit(true);
   };
   container.querySelector("#dtHeightInp").onchange = (e) => {
     test.heightCm = e.target.value === "" ? "" : Number(String(e.target.value).replace(",", "."));
+    if (test.heightCm === "") recordClearedMetricStamp(test, "heightCm");
+    else clearFieldTombstoneOnSet(test, "heightCm");
     commit(false);
   };
   container.querySelector("#dtSexSel").onchange = (e) => { athlete.profile.sex = e.target.value; commit(true); };
@@ -1085,7 +1092,8 @@ export function renderDataView({
       const editF = (mod?.fields || []).filter((f) => f.editable && !f.derived);
       for (const f of editF) {
         const anyVal = runs.some((r) => r?.[f.key] !== "" && r?.[f.key] !== undefined && Number(r[f.key]) > 0);
-        if (!anyVal) delete test.metrics[f.key];
+        if (!anyVal) { delete test.metrics[f.key]; recordClearedMetricStamp(test, f.key); }
+        else clearFieldTombstoneOnSet(test, f.key);
       }
       commit(true);
     };
@@ -1106,11 +1114,12 @@ export function renderDataView({
       const rIdx = Number(btn.dataset.ridx);
       const runs = ensureCoupledArray(modId);
       runs.splice(rIdx, 1);
+      if (runs.length === 0) recordClearedMetricStamp(test, `__coupled_${modId}`);
       const mod = getModuleById(modId, state.labSettings);
       const editF = (mod?.fields || []).filter((f) => f.editable && !f.derived);
       for (const f of editF) {
         const anyVal = runs.some((r) => r?.[f.key] !== "" && r?.[f.key] !== undefined && Number(r[f.key]) > 0);
-        if (!anyVal) delete test.metrics[f.key];
+        if (!anyVal) { delete test.metrics[f.key]; recordClearedMetricStamp(test, f.key); }
       }
       commit(true);
     };
@@ -1155,6 +1164,7 @@ export function renderDataView({
       test.jumpReachVariants = (test.jumpReachVariants || []).filter((x) => x !== k);
       delete test.metrics[k];
       delete test.scalarTrials[k];
+      recordClearedMetricStamp(test, k);
       commit(true);
     };
   });
@@ -1171,7 +1181,9 @@ export function renderDataView({
         delete test.metrics[`yoyo_${k}_level`];
         delete test.metrics[`yoyo_${k}_shuttle`];
         delete test.metrics[`yoyo_${k}_m`];
+        recordClearedMetricStamp(test, [`yoyo_${k}_level`, `yoyo_${k}_shuttle`, `yoyo_${k}_m`, `yoyo_${k}_vo2`]);
       } else {
+        clearFieldTombstoneOnSet(test, [`yoyo_${k}_level`, `yoyo_${k}_shuttle`, `yoyo_${k}_m`, `yoyo_${k}_vo2`]);
         test.metrics[`yoyo_${k}_level`] = lv;
         test.metrics[`yoyo_${k}_shuttle`] = sh;
         const meters = yoyoLevelShuttleToMeters(k, lv, sh);
@@ -1188,9 +1200,11 @@ export function renderDataView({
         delete test.metrics[`yoyo_${k}_m`];
         delete test.metrics[`yoyo_${k}_level`];
         delete test.metrics[`yoyo_${k}_shuttle`];
+        recordClearedMetricStamp(test, [`yoyo_${k}_level`, `yoyo_${k}_shuttle`, `yoyo_${k}_m`, `yoyo_${k}_vo2`]);
       } else {
         const mVal = Number(raw.replace(",", "."));
         if (Number.isFinite(mVal) && mVal > 0) {
+          clearFieldTombstoneOnSet(test, [`yoyo_${k}_level`, `yoyo_${k}_shuttle`, `yoyo_${k}_m`, `yoyo_${k}_vo2`]);
           test.metrics[`yoyo_${k}_m`] = mVal;
           const ls = yoyoMetersToLevelShuttle(k, mVal);
           if (ls) {
@@ -1218,13 +1232,16 @@ export function renderDataView({
       const anyNum = test.scalarTrials[fKey].some((v) => v !== "" && Number.isFinite(Number(v)) && Number(v) > 0);
       if (!anyNum) {
         delete test.metrics[fKey];
+        recordClearedMetricStamp(test, fKey);
         if (fKey === "imtp_max_force_n" || fKey === "imtp_max_force_kg") {
           delete test.metrics.imtp_max_force_n;
           delete test.metrics.imtp_max_force_kg;
           delete test.scalarTrials.imtp_max_force_n;
           delete test.scalarTrials.imtp_max_force_kg;
+          recordClearedMetricStamp(test, ["imtp_max_force_n", "imtp_max_force_kg", "imtp_rel_strength"]);
         }
       } else {
+        clearFieldTombstoneOnSet(test, fKey);
         if (fKey === "imtp_max_force_kg") delete test.scalarTrials.imtp_max_force_n;
         if (fKey === "imtp_max_force_n") delete test.scalarTrials.imtp_max_force_kg;
       }
@@ -1252,7 +1269,7 @@ export function renderDataView({
       if (Array.isArray(test.scalarTrials?.[fKey])) {
         test.scalarTrials[fKey].splice(idx, 1);
         const anyNum = test.scalarTrials[fKey].some((v) => v !== "" && Number.isFinite(Number(v)) && Number(v) > 0);
-        if (!anyNum) delete test.metrics[fKey];
+        if (!anyNum) { delete test.metrics[fKey]; recordClearedMetricStamp(test, fKey); }
         commit(true);
       }
     };
@@ -1273,9 +1290,13 @@ export function renderDataView({
       const raw = inp.value;
       if (raw === "") {
         delete test.metrics[key];
+        recordClearedMetricStamp(test, key);
       } else {
         const parsed = Number(String(raw).replace(",", "."));
-        if (Number.isFinite(parsed)) test.metrics[key] = parsed;
+        if (Number.isFinite(parsed)) {
+          clearFieldTombstoneOnSet(test, key);
+          test.metrics[key] = parsed;
+        }
       }
       const modId = inp.dataset.modid;
       if (test.trialsByModule?.[modId]?.trials?.length) {
@@ -1317,20 +1338,30 @@ export function renderDataView({
       const modId = delBtn.dataset.modid;
       const obj = test.trialsByModule?.[modId];
       if (!obj) return;
-      obj.trials = (obj.trials || []).filter((t) => t.id !== delBtn.dataset.deltrial);
-      if (obj.selectionMode === delBtn.dataset.deltrial) obj.selectionMode = "best";
+      const delTrialId = delBtn.dataset.deltrial;
+      recordTrialTombstone(state, test, delTrialId);
+      obj.trials = (obj.trials || []).filter((t) => t.id !== delTrialId);
+      if (obj.selectionMode === delTrialId) obj.selectionMode = "best";
+      const nowMs = Date.now();
       if (obj.trials.length === 0) {
         const modDef = getModuleById(modId, state.labSettings);
+        const clearedKeys = [];
         for (const f of modDef?.fields || []) {
+          clearedKeys.push(f.key);
           if (test.metrics && f.key in test.metrics) test.metrics[f.key] = null;
         }
-        if (modId === "imtp" && test.metrics) {
+        if (modId === "imtp") {
           ["imtp_imp_100", "imtp_imp_200", "imtp_imp_250"].forEach((k) => {
-            if (k in test.metrics) test.metrics[k] = null;
+            clearedKeys.push(k);
+            if (test.metrics && k in test.metrics) test.metrics[k] = null;
           });
         }
+        recordClearedMetricStamp(test, clearedKeys, nowMs);
       }
-      commit(true);
+      test.updatedAt = nowMs;
+      athlete.updatedAt = nowMs;
+      recomputeTestSessionMetrics(test, state.labSettings);
+      onMutate({ athlete, syncMeta: true, rerender: true });
     };
   });
   container.querySelectorAll(".pick-avg-mode-btn").forEach((b) => {

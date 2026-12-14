@@ -1,5 +1,8 @@
 // js/cloud-sync.js — Fast & Visual Firebase Firestore Cloud Sync (v84: Direct zero-iframe boot when auth not required, Persistent IndexedDB cache, Incremental docChanges, Live Server Ping & Telemetry)
 const CLOUD_CFG_KEY = "force_lab_cloud_config";
+const CLOUD_DIRTY_QUEUE_KEY = "force_lab_cloud_dirty_queue_v1";
+const CLOUD_DOC_WARN_BYTES = 750000;      // 750 KB -> vis advarsel så brugeren selv kan rydde op i gamle .acp-forsøg
+const CLOUD_DOC_HARD_MAX_BYTES = 995000;  // ~995 KB -> bloker kun selve denne udøvers cloud-upload før Firestore 1.048.576 B hard-limit
 
 const DEFAULT_CLOUD_CFG = {
   enabled: false,
@@ -21,11 +24,13 @@ let unsubscribeSnapshot = null;
 let unsubscribeMetaSnapshot = null;
 let unsubscribeAuth = null;
 let currentUser = null;
-let syncStatus = "local"; // 'local' | 'online' | 'syncing' | 'auth_required' | 'error'
+let syncStatus = "local"; // 'local' | 'online' | 'syncing' | 'auth_required' | 'offline' | 'error'
 let syncMessage = "Kun lokal lagring (Cloud slået fra)";
 let statusListeners = [];
 let remoteDataCallback = null;
 let remoteMetaCallback = null;
+let lastInitOptions = null;
+let isReconnectingOnline = false;
 let isApplyingRemote = false;
 let hasReceivedInitialServerSnapshot = false;
 
@@ -43,12 +48,88 @@ let cloudTelemetry = {
 const recentlyDeletedAthleteIds = new Set();
 let persistentDeletedAthleteIds = new Set();
 
-// Debounced write queue + in-flight echo shield
+// Debounced write queue + persistent localStorage dirty-IDs + in-flight echo shield
 const pendingAthleteMap = new Map();
+const persistedDirtyAthIds = new Set();
+let persistedDirtyMeta = false;
 const inFlightAthleteCounts = new Map(); // athId -> active network write count
 const recentLocalWriteUntil = new Map(); // athId -> timestamp ms
 let pendingMetaState = null;
 let flushTimer = null;
+
+// Størrelsesadvarsler pr. udøver (uden automatisk nedsampling!)
+const cloudSizeWarningsMap = new Map(); // athId -> { athleteId, name, bytes, kb, curveCount, testCount, level: 'warn'|'blocked', updatedAt }
+const sizeWarningListeners = [];
+
+export function onCloudSizeWarning(fn) {
+  sizeWarningListeners.push(fn);
+}
+
+export function getCloudSizeWarnings() {
+  return Array.from(cloudSizeWarningsMap.values()).sort((a, b) => b.bytes - a.bytes);
+}
+
+function emitSizeWarningEvent(entry) {
+  for (const fn of sizeWarningListeners) {
+    try { fn(entry, getCloudSizeWarnings()); } catch {}
+  }
+}
+
+function loadPersistedDirtyQueue() {
+  try {
+    const raw = localStorage.getItem(CLOUD_DIRTY_QUEUE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.athleteIds)) {
+      for (const id of parsed.athleteIds) {
+        if (id) persistedDirtyAthIds.add(String(id));
+      }
+    }
+    persistedDirtyMeta = Boolean(parsed?.syncMeta);
+  } catch {}
+}
+
+function savePersistedDirtyQueue() {
+  try {
+    if (persistedDirtyAthIds.size === 0 && !persistedDirtyMeta) {
+      localStorage.removeItem(CLOUD_DIRTY_QUEUE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      CLOUD_DIRTY_QUEUE_KEY,
+      JSON.stringify({
+        athleteIds: Array.from(persistedDirtyAthIds),
+        syncMeta: Boolean(persistedDirtyMeta),
+        updatedAt: Date.now()
+      })
+    );
+  } catch {}
+}
+
+function rehydratePendingQueueFromState(localState) {
+  if (!localState) return;
+  if (persistedDirtyAthIds.size > 0 && Array.isArray(localState.athletes)) {
+    const byId = new Map(localState.athletes.filter((a) => a?.id).map((a) => [String(a.id), a]));
+    for (const idStr of Array.from(persistedDirtyAthIds)) {
+      if (persistentDeletedAthleteIds.has(idStr)) {
+        persistedDirtyAthIds.delete(idStr);
+        continue;
+      }
+      const ath = byId.get(idStr);
+      if (ath) {
+        if (!pendingAthleteMap.has(idStr)) pendingAthleteMap.set(idStr, ath);
+      } else {
+        persistedDirtyAthIds.delete(idStr);
+      }
+    }
+  }
+  if (persistedDirtyMeta && !pendingMetaState) {
+    pendingMetaState = localState;
+  }
+  savePersistedDirtyQueue();
+}
+
+loadPersistedDirtyQueue();
 
 function isAthleteProtectedFromEcho(idStr, incomingUpdatedAt = 0, getCurrentLocalState = null) {
   if (!idStr) return false;
@@ -81,6 +162,9 @@ export function markAthleteDeleted(athleteId) {
   recentlyDeletedAthleteIds.add(idStr);
   persistentDeletedAthleteIds.add(idStr);
   pendingAthleteMap.delete(idStr);
+  persistedDirtyAthIds.delete(idStr);
+  cloudSizeWarningsMap.delete(idStr);
+  savePersistedDirtyQueue();
 }
 
 export function unmarkAthleteDeleted(athleteId) {
@@ -113,11 +197,123 @@ export function saveCloudConfig(nextCfg) {
   return cloudCfg;
 }
 
+export function isBrowserOffline() {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+export function getPendingCloudCount() {
+  const uniqueAthIds = new Set([...pendingAthleteMap.keys(), ...persistedDirtyAthIds]);
+  return uniqueAthIds.size + (pendingMetaState || persistedDirtyMeta ? 1 : 0);
+}
+
+export function isAthleteDirtyInCloudQueue(athleteId) {
+  if (!athleteId) return false;
+  const idStr = String(athleteId);
+  return pendingAthleteMap.has(idStr) || persistedDirtyAthIds.has(idStr) || (inFlightAthleteCounts.get(idStr) || 0) > 0;
+}
+
+export function isMetaDirtyInCloudQueue() {
+  return Boolean(pendingMetaState || persistedDirtyMeta);
+}
+
+function buildOfflineQueueMessage(baseText = "Offline — intet internet") {
+  const cnt = pendingAthleteMap.size;
+  if (cnt > 0) {
+    return `${baseText} · ${cnt} udøver${cnt === 1 ? "" : "e"} gemt lokalt og synkroniseres automatisk, når nettet er tilbage`;
+  }
+  if (pendingMetaState) {
+    return `${baseText} · Lokale ændringer er gemt og synkroniseres automatisk, når nettet er tilbage`;
+  }
+  return `${baseText} · Alle data gemmes sikkert lokalt og synkroniseres automatisk, når nettet er tilbage`;
+}
+
+// Skeln knivskarpt mellem (A) Enheden er offline, (B) CDN-modul kunne ikke hentes, og (C) Firestore afviser / fejlkonfigureret!
+export function classifyCloudError(err) {
+  const code = String(err?.code || "").trim();
+  const rawMsg = String(err?.message || err || "").trim();
+  const low = `${code} ${rawMsg}`.toLowerCase();
+
+  if (isBrowserOffline()) {
+    return {
+      isOffline: true,
+      status: "offline",
+      headline: "Offline — arbejder lokalt",
+      message: buildOfflineQueueMessage("Offline — ingen internetforbindelse")
+    };
+  }
+
+  const isDynamicModuleFetchErr =
+    low.includes("failed to fetch dynamically imported module") ||
+    low.includes("importing a module script failed") ||
+    low.includes("error loading dynamically imported module") ||
+    low.includes("failed to fetch") ||
+    low.includes("networkerror when attempting to fetch") ||
+    low.includes("err_internet_disconnected") ||
+    low.includes("err_name_not_resolved");
+
+  if (isDynamicModuleFetchErr) {
+    return {
+      isOffline: false,
+      isNetworkUnreachable: true,
+      status: "error",
+      headline: "Kan ikke nå Firebase-serveren",
+      message: "Kunne ikke hente Firebase Cloud-modulet (gstatic.com kan ikke nås — tjek internetforbindelse eller firewall). Dine data gemmes fortsat lokalt."
+    };
+  }
+
+  if (code === "not-found" || low.includes("404") || low.includes("not exist") || low.includes("(default) does not exist")) {
+    return {
+      isOffline: false,
+      status: "error",
+      headline: "Firestore-database ikke fundet (404)",
+      message: "Firestore-databasen blev ikke fundet på projektet — tjek projectId og at 'Firestore Database' (default) er oprettet i Firebase Console."
+    };
+  }
+
+  if (code === "permission-denied" || low.includes("missing or insufficient permissions")) {
+    return {
+      isOffline: false,
+      status: "error",
+      headline: "Adgang afvist af Firestore-regler",
+      message: "Firestore afviste adgang (permission-denied) — tjek sikkerhedsreglerne i Firebase Console eller log ind med en godkendt Google-konto."
+    };
+  }
+
+  if (code === "unauthenticated") {
+    return {
+      isOffline: false,
+      status: "auth_required",
+      headline: "Login påkrævet",
+      message: "Firestore kræver Google-login for dette workspace."
+    };
+  }
+
+  if (code === "unavailable" || low.includes("client is offline") || low.includes("could not reach cloud firestore backend")) {
+    return {
+      isOffline: false,
+      isNetworkUnreachable: true,
+      status: "error",
+      headline: "Kan ikke forbinde til Firestore",
+      message: "Netværket er aktivt, men Firestore svarede ikke (unavailable — prøv evt. 'Stabil firewall-tilstand / Long-Polling'). Lokale ændringer ligger sikkert i kø."
+    };
+  }
+
+  return {
+    isOffline: false,
+    status: "error",
+    headline: "Firestore-forbindelsesfejl",
+    message: `Firestore-fejl: ${code || rawMsg || "Tjek Firebase-konfigurationen"}`
+  };
+}
+
 export function getCloudState() {
   return {
     config: cloudCfg,
     status: syncStatus,
     message: syncMessage,
+    isBrowserOffline: isBrowserOffline(),
+    pendingCount: getPendingCloudCount(),
+    sizeWarnings: getCloudSizeWarnings(),
     telemetry: {
       ...cloudTelemetry,
       pingHistory: [...cloudTelemetry.pingHistory]
@@ -273,43 +469,115 @@ function sanitizeFirestoreValue(val) {
   return out;
 }
 
-function compactForceTrialsForCloud(trialsByModule, maxPts = 650) {
-  if (!trialsByModule || typeof trialsByModule !== "object") return {};
+// INGEN automatisk nedsampling i Cloud: bevarer alle lagrede rowsEncoded 100% uændret!
+function prepareForceTrialsFullResForCloud(trialsByModule) {
+  if (!trialsByModule || typeof trialsByModule !== "object") return { out: {}, curveCount: 0 };
   const out = {};
+  let curveCount = 0;
   for (const [modId, modData] of Object.entries(trialsByModule)) {
     const trials = Array.isArray(modData?.trials) ? modData.trials : [];
+    curveCount += trials.length;
     out[modId] = {
       ...modData,
       trials: trials.map((tr) => {
-        const rows = Array.isArray(tr.rowsEncoded) ? tr.rowsEncoded : [];
-        let slimRows = rows;
-        if (rows.length > maxPts) {
-          const stride = Math.ceil(rows.length / maxPts);
-          slimRows = rows.filter((_, idx) => idx % stride === 0);
-        }
-        const copy = { ...tr, rowsEncoded: slimRows };
-        delete copy.series;
+        const copy = { ...tr };
+        delete copy.series; // kun afledt runtime-array fjernes; rowsEncoded bevares 1:1
         return copy;
       })
     };
   }
-  return out;
+  return { out, curveCount };
 }
 
-function serializeAthleteForCloud(ath) {
-  const testCount = (ath.tests || []).length;
-  const maxPts = testCount > 6 ? 400 : 650;
-  return sanitizeFirestoreValue(JSON.parse(
-    JSON.stringify({
-      ...ath,
-      updatedAt: Number(ath.updatedAt) || Date.now(),
-      tests: (ath.tests || []).map((t) => ({
-        ...t,
-        updatedAt: Number(t.updatedAt) || 0,
-        trialsByModule: compactForceTrialsForCloud(t.trialsByModule, maxPts)
-      }))
-    })
-  ));
+function measureUtf8Bytes(str) {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(str).length;
+  }
+  return unescape(encodeURIComponent(str)).length;
+}
+
+function inspectAndSerializeAthleteForCloud(ath, { emitAlert = true } = {}) {
+  let totalCurves = 0;
+  const testsPrepared = (ath.tests || []).map((t) => {
+    const { out, curveCount } = prepareForceTrialsFullResForCloud(t.trialsByModule);
+    totalCurves += curveCount;
+    return {
+      ...t,
+      updatedAt: Number(t.updatedAt) || 0,
+      trialsByModule: out
+    };
+  });
+
+  const jsonStr = JSON.stringify({
+    ...ath,
+    updatedAt: Number(ath.updatedAt) || Date.now(),
+    tests: testsPrepared
+  });
+
+  const bytes = measureUtf8Bytes(jsonStr);
+  const kb = Math.round(bytes / 1024);
+  const idStr = String(ath.id || "");
+  const name = ath.profile?.name || "Udøver";
+
+  if (bytes > CLOUD_DOC_HARD_MAX_BYTES) {
+    const entry = {
+      athleteId: idStr,
+      name,
+      bytes,
+      kb,
+      curveCount: totalCurves,
+      testCount: testsPrepared.length,
+      level: "blocked",
+      updatedAt: Date.now()
+    };
+    const prev = cloudSizeWarningsMap.get(idStr);
+    cloudSizeWarningsMap.set(idStr, entry);
+    if (emitAlert && (!prev || prev.level !== "blocked" || Math.abs(prev.kb - kb) >= 15)) {
+      emitSizeWarningEvent(entry);
+    }
+    return { doc: null, bytes, kb, curveCount: totalCurves, tooLarge: true, nearLimit: true, warningEntry: entry };
+  }
+
+  if (bytes >= CLOUD_DOC_WARN_BYTES) {
+    const entry = {
+      athleteId: idStr,
+      name,
+      bytes,
+      kb,
+      curveCount: totalCurves,
+      testCount: testsPrepared.length,
+      level: "warn",
+      updatedAt: Date.now()
+    };
+    const prev = cloudSizeWarningsMap.get(idStr);
+    cloudSizeWarningsMap.set(idStr, entry);
+    if (emitAlert && (!prev || Math.abs(prev.kb - kb) >= 25)) {
+      emitSizeWarningEvent(entry);
+    }
+    return {
+      doc: sanitizeFirestoreValue(JSON.parse(jsonStr)),
+      bytes,
+      kb,
+      curveCount: totalCurves,
+      tooLarge: false,
+      nearLimit: true,
+      warningEntry: entry
+    };
+  }
+
+  if (cloudSizeWarningsMap.has(idStr)) {
+    cloudSizeWarningsMap.delete(idStr);
+    emitSizeWarningEvent(null);
+  }
+  return {
+    doc: sanitizeFirestoreValue(JSON.parse(jsonStr)),
+    bytes,
+    kb,
+    curveCount: totalCurves,
+    tooLarge: false,
+    nearLimit: false,
+    warningEntry: null
+  };
 }
 
 function stripCurveRowsFromTrials(trialsByModule) {
@@ -372,7 +640,11 @@ function serializeMetaForCloud(state) {
     },
     deletedIds: {
       athletes: Array.from(new Set((state.deletedIds?.athletes || []).map(String))),
-      tests: Array.from(new Set((state.deletedIds?.tests || []).map(String)))
+      tests: Array.from(new Set((state.deletedIds?.tests || []).map(String))),
+      trials: Array.from(new Set((state.deletedIds?.trials || []).map(String))).slice(-2000),
+      teams: Array.from(new Set((state.deletedIds?.teams || []).map(String))),
+      disciplines: Array.from(new Set((state.deletedIds?.disciplines || []).map(String))),
+      plannedRounds: Array.from(new Set((state.deletedIds?.plannedRounds || []).map(String)))
     },
     trash: { athletes: tAthletes, tests: tTests }
   });
@@ -434,6 +706,11 @@ export async function pingCloudNow() {
   if (!cloudCfg.enabled || !cloudCfg.firebaseConfig?.apiKey) {
     return { ok: false, pingMs: null, message: "Cloud er ikke slået til." };
   }
+  if (isBrowserOffline()) {
+    const msg = buildOfflineQueueMessage("Offline — Test Ping kræver internetforbindelse");
+    emitStatus("offline", msg);
+    return { ok: false, isOffline: true, pingMs: null, message: "📴 Du er offline lige nu (ingen internetforbindelse). Test Ping kræver netværk — alle dine data gemmes sikkert lokalt." };
+  }
   try {
     const sdk = await loadFirebaseCoreSdk();
     if (!fbDb) {
@@ -457,41 +734,68 @@ export async function pingCloudNow() {
     emitStatus("online", "Online & synkroniseret med Firebase Cloud");
     return { ok: true, pingMs: elapsed };
   } catch (err) {
+    const info = classifyCloudError(err);
+    if (info.isOffline) {
+      emitStatus("offline", info.message);
+      return { ok: false, isOffline: true, pingMs: null, message: "📴 Enheden er offline — kan ikke pinge skyen lige nu. Dine data gemmes trygt lokalt." };
+    }
     console.warn("Cloud ping fejl:", err);
-    const msg = `Ping fejlede: ${err.code || err.message || "Ingen forbindelse"}`;
-    emitStatus("error", msg);
-    return { ok: false, pingMs: null, message: msg };
+    emitStatus(info.status, info.message);
+    return { ok: false, pingMs: null, message: info.message };
   }
 }
 
 export async function initCloudSync({ onRemoteStateMerge, onRemoteMetaMerge, getCurrentLocalState, testConnection = false }) {
-  remoteDataCallback = onRemoteStateMerge;
+  if (onRemoteStateMerge) remoteDataCallback = onRemoteStateMerge;
   if (onRemoteMetaMerge) remoteMetaCallback = onRemoteMetaMerge;
+  lastInitOptions = {
+    onRemoteStateMerge: remoteDataCallback,
+    onRemoteMetaMerge: remoteMetaCallback,
+    getCurrentLocalState
+  };
 
   if (!window.__forceCloudNetListenersBound) {
     window.__forceCloudNetListenersBound = true;
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden" && pendingAthleteMap.size > 0) {
+      if (document.visibilityState === "hidden" && !isBrowserOffline() && (pendingAthleteMap.size > 0 || pendingMetaState)) {
         flushCloudQueueNow();
       }
     });
     window.addEventListener("pagehide", () => {
-      if (pendingAthleteMap.size > 0) flushCloudQueueNow();
+      if (!isBrowserOffline() && (pendingAthleteMap.size > 0 || pendingMetaState)) flushCloudQueueNow();
     });
     window.addEventListener("beforeunload", () => {
-      if (pendingAthleteMap.size > 0) flushCloudQueueNow();
+      if (!isBrowserOffline() && (pendingAthleteMap.size > 0 || pendingMetaState)) flushCloudQueueNow();
     });
-    window.addEventListener("online", () => {
-      if (cloudCfg.enabled && fbDb) {
-        if (!cloudCfg.requireGoogleAuth || currentUser) {
-          emitStatus("online", "Online & synkroniseret med Firebase Cloud");
-          flushCloudQueueNow();
+    window.addEventListener("online", async () => {
+      if (!cloudCfg.enabled || !cloudCfg.firebaseConfig?.apiKey) {
+        emitStatus("local", "Kun lokal lagring (Cloud slået fra)");
+        return;
+      }
+      if (isReconnectingOnline) return;
+      isReconnectingOnline = true;
+      try {
+        // Hvis appen blev åbnet mens PC'en var offline (så Firebase SDK/listener aldrig kom op), start den fuldt nu!
+        if (!fbDb || !fbCoreModules || !unsubscribeSnapshot) {
+          emitStatus("syncing", "Netværk genoprettet — forbinder til Firebase Cloud...");
+          await initCloudSync({ ...(lastInitOptions || {}), testConnection: false });
         }
+        if (fbDb && (!cloudCfg.requireGoogleAuth || currentUser)) {
+          if (pendingAthleteMap.size > 0 || pendingMetaState) {
+            await flushCloudQueueNow();
+          } else {
+            emitStatus("online", "Online & synkroniseret med Firebase Cloud");
+          }
+        }
+      } finally {
+        isReconnectingOnline = false;
       }
     });
     window.addEventListener("offline", () => {
       if (cloudCfg.enabled) {
-        emitStatus("error", "Ingen netværksforbindelse — gemmer lokalt indtil nettet er tilbage");
+        emitStatus("offline", buildOfflineQueueMessage("Offline — ingen internetforbindelse"));
+      } else {
+        emitStatus("local", "Kun lokal lagring (Cloud slået fra)");
       }
     });
   }
@@ -499,6 +803,18 @@ export async function initCloudSync({ onRemoteStateMerge, onRemoteMetaMerge, get
   if (!cloudCfg.enabled || !cloudCfg.firebaseConfig?.apiKey) {
     stopCloudSync();
     return { ok: !cloudCfg.enabled, message: syncMessage };
+  }
+
+  // Graceful Offline Cold-Start: Hvis vi er offline fra start, undgå røde fejl og kør videre på lokal IndexedDB, indtil 'online'-eventet fyrer!
+  if (isBrowserOffline() && !fbCoreModules) {
+    if (getCurrentLocalState) {
+      const locSt = getCurrentLocalState();
+      syncDeletedIdsFromState(locSt);
+      rehydratePendingQueueFromState(locSt);
+    }
+    const offMsg = buildOfflineQueueMessage("Offline — intet internet ved opstart");
+    emitStatus("offline", offMsg);
+    return { ok: false, isOffline: true, message: offMsg };
   }
 
   const bootStartMs = performance.now();
@@ -522,10 +838,15 @@ export async function initCloudSync({ onRemoteStateMerge, onRemoteMetaMerge, get
       });
 
       if (getCurrentLocalState) {
-        syncDeletedIdsFromState(getCurrentLocalState());
+        const locSt = getCurrentLocalState();
+        syncDeletedIdsFromState(locSt);
+        rehydratePendingQueueFromState(locSt);
       }
 
       const firstSnapPromise = startRealtimeListener(sdk, getCurrentLocalState, bootStartMs);
+      if (!testConnection && (pendingAthleteMap.size > 0 || pendingMetaState)) {
+        setTimeout(() => { void flushCloudQueueNow(); }, 600);
+      }
 
       if (testConnection && getCurrentLocalState) {
         const pushed = await pushFullStateToCloud(getCurrentLocalState());
@@ -580,9 +901,14 @@ export async function initCloudSync({ onRemoteStateMerge, onRemoteMetaMerge, get
       }
 
       if (getCurrentLocalState) {
-        syncDeletedIdsFromState(getCurrentLocalState());
+        const locSt = getCurrentLocalState();
+        syncDeletedIdsFromState(locSt);
+        rehydratePendingQueueFromState(locSt);
       }
       await startRealtimeListener(sdk, getCurrentLocalState, bootStartMs);
+      if (!testConnection && (pendingAthleteMap.size > 0 || pendingMetaState)) {
+        setTimeout(() => { void flushCloudQueueNow(); }, 600);
+      }
 
       if (testConnection && getCurrentLocalState) {
         const pushed = await pushFullStateToCloud(getCurrentLocalState());
@@ -603,14 +929,23 @@ export async function initCloudSync({ onRemoteStateMerge, onRemoteMetaMerge, get
     ]);
     return outcome;
   } catch (err) {
-    console.error("Firebase init fejl:", err);
-    const errMsg = `Firebase-fejl: ${err.code || err.message || "Tjek konfiguration"}`;
-    emitStatus("error", errMsg);
-    return { ok: false, message: errMsg };
+    const info = classifyCloudError(err);
+    if (info.isOffline) {
+      console.info("Cloud-synkronisering sat på pause (enheden er offline — arbejder 100% lokalt).");
+      emitStatus("offline", info.message);
+      return { ok: false, isOffline: true, message: info.message };
+    }
+    console.warn("Firebase init advarsel:", err);
+    emitStatus(info.status, info.message);
+    return { ok: false, message: info.message };
   }
 }
 
 export async function signInWithGoogle() {
+  if (isBrowserOffline()) {
+    alert("📴 Du er offline lige nu.\n\nGoogle-login kræver internetforbindelse. Du kan fortsat arbejde 100% lokalt i appen, og logge ind når nettet er tilbage.");
+    return;
+  }
   try {
     const sdk = await loadFirebaseFullSdkWithAuth();
     if (!fbAuth) {
@@ -625,7 +960,8 @@ export async function signInWithGoogle() {
     const provider = new sdk.GoogleAuthProvider();
     await sdk.signInWithPopup(fbAuth, provider);
   } catch (err) {
-    alert("Google-login fejlede: " + (err.message || err));
+    const info = classifyCloudError(err);
+    alert(info.isOffline ? "📴 Google-login kunne ikke gennemføres, fordi du er offline." : ("Google-login fejlede: " + info.message));
   }
 }
 
@@ -753,8 +1089,8 @@ function startRealtimeListener(sdk, getCurrentLocalState, bootStartMs = performa
         }
       }
 
-      if (!navigator.onLine) {
-        emitStatus("error", "Offline — viser lokal cache og venter på netværk");
+      if (isBrowserOffline()) {
+        emitStatus("offline", buildOfflineQueueMessage("Offline — viser lokal cache"));
       } else if (fromCache && !hasReceivedInitialServerSnapshot) {
         emitStatus("syncing", "Indlæst lynhurtigt fra lokal cache — verificerer med skyen...");
       } else {
@@ -767,13 +1103,12 @@ function startRealtimeListener(sdk, getCurrentLocalState, bootStartMs = performa
       }
     },
     (err) => {
-      console.error("Firestore snapshot fejl:", err);
-      const code = String(err?.code || "");
-      const msg = String(err?.message || "");
-      if (code === "not-found" || msg.includes("404") || msg.includes("not exist")) {
-        emitStatus("error", "Firestore-databasen blev ikke fundet (404) — tjek projectId og at 'Firestore Database' (default) er oprettet i Firebase Console.");
+      const info = classifyCloudError(err);
+      if (info.isOffline) {
+        emitStatus("offline", info.message);
       } else {
-        emitStatus("error", `Adgang afvist eller netværksfejl: ${code || msg}`);
+        console.warn("Firestore snapshot fejl:", err);
+        emitStatus(info.status, info.message);
       }
       if (resolveFirstSnap) {
         resolveFirstSnap();
@@ -785,17 +1120,86 @@ function startRealtimeListener(sdk, getCurrentLocalState, bootStartMs = performa
   return firstSnapPromise;
 }
 
+const CLOUD_CHUNK_SIZE = 60; // Skriv maks. 60 udøvere ad gangen så >1.100 udøvere aldrig overbelaster Firestore SDK eller browser-RAM
+
+async function writeAthletesInChunks(sdk, wsId, athletesList, { onProgress = null, emitSizeAlerts = true } = {}) {
+  const skippedOversized = [];
+  const nearLimitEntries = [];
+  const validItems = [];
+
+  for (const ath of athletesList) {
+    if (!ath?.id || persistentDeletedAthleteIds.has(String(ath.id))) continue;
+    const res = inspectAndSerializeAthleteForCloud(ath, { emitAlert: emitSizeAlerts });
+    if (res.tooLarge) {
+      skippedOversized.push(res.warningEntry);
+      continue;
+    }
+    if (res.nearLimit && res.warningEntry) {
+      nearLimitEntries.push(res.warningEntry);
+    }
+    validItems.push({ idStr: String(ath.id), doc: res.doc });
+  }
+
+  const total = validItems.length;
+  for (let start = 0; start < total; start += CLOUD_CHUNK_SIZE) {
+    const slice = validItems.slice(start, start + CLOUD_CHUNK_SIZE);
+    if (typeof sdk.writeBatch === "function") {
+      const batch = sdk.writeBatch(fbDb);
+      for (const item of slice) {
+        const docRef = sdk.doc(fbDb, "force_workspaces", wsId, "athletes", item.idStr);
+        batch.set(docRef, item.doc);
+      }
+      await batch.commit();
+    } else {
+      await Promise.all(
+        slice.map((item) => {
+          const docRef = sdk.doc(fbDb, "force_workspaces", wsId, "athletes", item.idStr);
+          return sdk.setDoc(docRef, item.doc);
+        })
+      );
+    }
+    if (onProgress && total > CLOUD_CHUNK_SIZE) {
+      onProgress(Math.min(start + slice.length, total), total);
+    }
+  }
+
+  return { writtenCount: total, skippedOversized, nearLimitEntries };
+}
+
 export function queueCloudSync({ athletes = [], syncMeta = false, state = null, delayMs = 380 } = {}) {
   if (!cloudCfg.enabled || isApplyingRemote) return;
   if (state) syncDeletedIdsFromState(state);
 
+  let dirtyChanged = false;
   for (const ath of athletes) {
     if (ath?.id && !persistentDeletedAthleteIds.has(String(ath.id))) {
-      pendingAthleteMap.set(String(ath.id), ath);
+      const idStr = String(ath.id);
+      pendingAthleteMap.set(idStr, ath);
+      if (!persistedDirtyAthIds.has(idStr)) {
+        persistedDirtyAthIds.add(idStr);
+        dirtyChanged = true;
+      }
     }
   }
   if (syncMeta && state) {
     pendingMetaState = state;
+    if (!persistedDirtyMeta) {
+      persistedDirtyMeta = true;
+      dirtyChanged = true;
+    }
+  }
+  if (dirtyChanged) {
+    savePersistedDirtyQueue();
+  }
+
+  // Når browseren er offline, gemmer vi ændringerne både i RAM og som persistent dirty-liste i localStorage (overlever F5 / lukning!)
+  if (isBrowserOffline()) {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    emitStatus("offline", buildOfflineQueueMessage("Offline — gemmer lokalt"));
+    return;
   }
 
   const waitMs = Math.max(80, Number(delayMs) || 380);
@@ -807,6 +1211,15 @@ export function queueCloudSync({ athletes = [], syncMeta = false, state = null, 
 }
 
 export async function flushCloudQueueNow() {
+  if (isBrowserOffline()) {
+    if (cloudCfg.enabled) {
+      emitStatus("offline", buildOfflineQueueMessage("Offline — gemmer lokalt"));
+    }
+    return false;
+  }
+  if (lastInitOptions?.getCurrentLocalState) {
+    rehydratePendingQueueFromState(lastInitOptions.getCurrentLocalState());
+  }
   if (!canWriteToCloud()) return false;
   if (pendingAthleteMap.size === 0 && !pendingMetaState) return true;
 
@@ -821,48 +1234,81 @@ export async function flushCloudQueueNow() {
     const idStr = String(ath.id);
     pushedIds.push(idStr);
     inFlightAthleteCounts.set(idStr, (inFlightAthleteCounts.get(idStr) || 0) + 1);
-    recentLocalWriteUntil.set(idStr, Date.now() + 2200);
+    recentLocalWriteUntil.set(idStr, Date.now() + 2500);
   }
 
   try {
-    emitStatus("syncing", "Synkroniserer ændringer til skyen...");
+    const totalCount = pushedIds.length;
+    emitStatus(
+      "syncing",
+      totalCount > CLOUD_CHUNK_SIZE
+        ? `Synkroniserer 0 / ${totalCount} udøvere til skyen...`
+        : "Synkroniserer ændringer til skyen..."
+    );
     const wsId = getWorkspaceId();
     const sdk = fbCoreModules;
-    const writes = [];
     const t0 = performance.now();
 
-    for (const ath of athletesToPush) {
-      if (!ath?.id || persistentDeletedAthleteIds.has(String(ath.id))) continue;
-      const cleanAth = serializeAthleteForCloud(ath);
-      const docRef = sdk.doc(fbDb, "force_workspaces", wsId, "athletes", String(ath.id));
-      writes.push(sdk.setDoc(docRef, cleanAth));
-    }
+    const { skippedOversized } = await writeAthletesInChunks(sdk, wsId, athletesToPush, {
+      emitSizeAlerts: true,
+      onProgress: (done, tot) => {
+        emitStatus("syncing", `Synkroniserer ${done} / ${tot} udøvere til skyen...`);
+      }
+    });
 
     if (metaStateToPush) {
       const metaRef = sdk.doc(fbDb, "force_workspaces", wsId, "meta", "sync_state");
-      writes.push(sdk.setDoc(metaRef, serializeMetaForCloud(metaStateToPush), { merge: true }));
+      await sdk.setDoc(metaRef, serializeMetaForCloud(metaStateToPush), { merge: true });
     }
 
-    await Promise.all(writes);
+    const skippedIdSet = new Set(skippedOversized.map((e) => e.athleteId));
     const doneNow = Date.now();
     for (const idStr of pushedIds) {
       recentLocalWriteUntil.set(idStr, doneNow + 1800);
+      if (!skippedIdSet.has(idStr) && !pendingAthleteMap.has(idStr)) {
+        persistedDirtyAthIds.delete(idStr);
+      }
     }
+    if (!pendingMetaState) {
+      persistedDirtyMeta = false;
+    }
+    savePersistedDirtyQueue();
+
     recordPingSample(performance.now() - t0);
     cloudTelemetry.lastSyncAt = doneNow;
-    emitStatus("online", "Online & synkroniseret med Firebase Cloud");
+
+    if (skippedOversized.length > 0) {
+      const names = skippedOversized.slice(0, 2).map((x) => `${x.name} (${x.kb} KB / ${x.curveCount} kurver)`).join(", ");
+      emitStatus(
+        "online",
+        `Synkroniseret — ⚠️ ${skippedOversized.length} udøver${skippedOversized.length === 1 ? "" : "e"} over 1 MB grænsen sprunget over i skyen (${names}). Ryd op i gamle .acp-forsøg.`
+      );
+    } else {
+      emitStatus("online", "Online & synkroniseret med Firebase Cloud");
+    }
     return true;
   } catch (err) {
-    // Re-queue any athlete that wasn't already overwritten by a newer edit so transient Wi-Fi drops never lose data!
+    // Re-queue i både RAM og persistent localStorage så ingen ændring nogensinde tabes ved netværksudfald!
     for (const ath of athletesToPush) {
       const idStr = String(ath?.id || "");
       if (idStr && !pendingAthleteMap.has(idStr) && !persistentDeletedAthleteIds.has(idStr)) {
         pendingAthleteMap.set(idStr, ath);
+        persistedDirtyAthIds.add(idStr);
       }
     }
-    if (metaStateToPush && !pendingMetaState) pendingMetaState = metaStateToPush;
-    console.error("Fejl under målrettet Firestore-synk:", err);
-    emitStatus("error", `Kunne ikke gemme til skyen: ${err.code || err.message}`);
+    if (metaStateToPush && !pendingMetaState) {
+      pendingMetaState = metaStateToPush;
+      persistedDirtyMeta = true;
+    }
+    savePersistedDirtyQueue();
+
+    const info = classifyCloudError(err);
+    if (info.isOffline) {
+      emitStatus("offline", info.message);
+    } else {
+      console.warn("Fejl under målrettet Firestore-synk:", err);
+      emitStatus(info.status, info.message);
+    }
     return false;
   } finally {
     for (const idStr of pushedIds) {
@@ -874,37 +1320,74 @@ export async function flushCloudQueueNow() {
 }
 
 export async function pushFullStateToCloud(state) {
+  if (isBrowserOffline()) {
+    if (cloudCfg.enabled) {
+      emitStatus("offline", buildOfflineQueueMessage("Offline — fuld synkronisering venter på netværk"));
+    }
+    return false;
+  }
+  if (cloudCfg.enabled && (!fbDb || !fbCoreModules) && lastInitOptions) {
+    await initCloudSync({ ...lastInitOptions, testConnection: false });
+  }
   if (!canWriteToCloud()) return false;
 
   try {
-    emitStatus("syncing", "Synkroniserer hele databasen til skyen...");
-    const wsId = getWorkspaceId();
-    const sdk = fbCoreModules;
-    const t0 = performance.now();
-
     syncDeletedIdsFromState(state);
     const activeAthletesToPush = (state.athletes || []).filter(
       (ath) => ath?.id && !persistentDeletedAthleteIds.has(String(ath.id))
     );
+    const total = activeAthletesToPush.length;
+    emitStatus("syncing", `Synkroniserer database i batches (0 / ${total} udøvere)...`);
 
-    const writes = activeAthletesToPush.map((ath) => {
-      const cleanAth = serializeAthleteForCloud(ath);
-      const docRef = sdk.doc(fbDb, "force_workspaces", wsId, "athletes", String(ath.id));
-      return sdk.setDoc(docRef, cleanAth);
+    const wsId = getWorkspaceId();
+    const sdk = fbCoreModules;
+    const t0 = performance.now();
+
+    const { writtenCount, skippedOversized } = await writeAthletesInChunks(sdk, wsId, activeAthletesToPush, {
+      emitSizeAlerts: true,
+      onProgress: (done, tot) => {
+        emitStatus("syncing", `Synkroniserer database i batches (${done} / ${tot} udøvere)...`);
+      }
     });
 
     const metaRef = sdk.doc(fbDb, "force_workspaces", wsId, "meta", "sync_state");
-    writes.push(sdk.setDoc(metaRef, serializeMetaForCloud(state), { merge: true }));
+    await sdk.setDoc(metaRef, serializeMetaForCloud(state), { merge: true });
 
-    await Promise.all(writes);
+    // Ryd fuldførte dirty-IDs (undtagen evt. >1 MB blokerede udøvere)
+    const skippedIdSet = new Set(skippedOversized.map((e) => e.athleteId));
+    for (const ath of activeAthletesToPush) {
+      const idStr = String(ath.id);
+      if (!skippedIdSet.has(idStr)) {
+        pendingAthleteMap.delete(idStr);
+        persistedDirtyAthIds.delete(idStr);
+      }
+    }
+    pendingMetaState = null;
+    persistedDirtyMeta = false;
+    savePersistedDirtyQueue();
+
     recordPingSample(performance.now() - t0);
     cloudTelemetry.lastSyncAt = Date.now();
-    cloudTelemetry.remoteAthleteCount = activeAthletesToPush.length;
-    emitStatus("online", "Online & synkroniseret med Firebase Cloud");
+    cloudTelemetry.remoteAthleteCount = writtenCount;
+
+    if (skippedOversized.length > 0) {
+      const names = skippedOversized.slice(0, 2).map((x) => `${x.name} (${x.kb} KB / ${x.curveCount} kurver)`).join(", ");
+      emitStatus(
+        "online",
+        `Synkroniseret (${writtenCount}/${total}) — ⚠️ ${skippedOversized.length} over 1 MB grænsen sprunget over (${names}).`
+      );
+    } else {
+      emitStatus("online", "Online & synkroniseret med Firebase Cloud");
+    }
     return true;
   } catch (err) {
-    console.error("Kunne ikke gemme til Firestore:", err);
-    emitStatus("error", `Kunne ikke gemme til skyen: ${err.code || err.message}`);
+    const info = classifyCloudError(err);
+    if (info.isOffline) {
+      emitStatus("offline", info.message);
+    } else {
+      console.warn("Kunne ikke gemme til Firestore:", err);
+      emitStatus(info.status, info.message);
+    }
     return false;
   }
 }
@@ -928,7 +1411,16 @@ export async function deleteAthleteFromCloud(athleteId, stateForMeta = null) {
 }
 
 export async function getFirestoreForLiveCapture(customConfig = null) {
-  const sdk = await loadFirebaseCoreSdk();
+  if (isBrowserOffline()) {
+    return { sdk: null, db: null, config: null, isOffline: true, errorMessage: "Enheden er offline (ingen internetforbindelse)." };
+  }
+  let sdk = null;
+  try {
+    sdk = await loadFirebaseCoreSdk();
+  } catch (err) {
+    const info = classifyCloudError(err);
+    return { sdk: null, db: null, config: null, isOffline: info.isOffline, errorMessage: info.message };
+  }
   if (customConfig && customConfig.apiKey && customConfig.projectId) {
     const appName = `forceipad_${customConfig.projectId}`;
     const existingApps = sdk.getApps ? sdk.getApps() : [];

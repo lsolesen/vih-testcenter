@@ -1,14 +1,16 @@
 // js/views/analysis-view.js — Interaktiv Kraftplatform-analyse med visuelle streger, kurvesletning, rådata-tabel & CSV-eksport
-import { getModuleById, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip } from "../storage.js?v=46";
-import { analyzeForceTrial, decodeCompactSeries } from "../acp-parser.js?v=46";
-import { renderForceCurveSvg } from "../charts-svg.js?v=46";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=46";
+import { getModuleById, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip, recordTrialTombstone, recordClearedMetricStamp } from "../storage.js?v=51";
+import { analyzeForceTrial, decodeCompactSeries } from "../acp-parser.js?v=51";
+import { renderForceCurveSvg } from "../charts-svg.js?v=51";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=51";
 
 let uiSelectedModId = null;
 let uiSelectedTrialId = null;
 let uiShowPower = true;
 let uiShowRawData = false;
 let uiRawOnlyEvents = false;
+let uiRawShowAll = false;
+const RAW_DATA_RENDER_LIMIT = 150;
 let pendingDeleteTrialId = null;
 
 function esc(s) {
@@ -18,6 +20,7 @@ function esc(s) {
 export function setAnalysisFocusModule(modId) {
   uiSelectedModId = modId;
   uiSelectedTrialId = null;
+  uiRawShowAll = false;
   pendingDeleteTrialId = null;
 }
 
@@ -285,6 +288,9 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
         return false;
       })
     : rawSeries.map((pt, idx) => ({ pt, idx }));
+  const visibleRawRows = (uiRawOnlyEvents || uiRawShowAll || displayedRawRows.length <= RAW_DATA_RENDER_LIMIT)
+    ? displayedRawRows
+    : displayedRawRows.slice(0, RAW_DATA_RENDER_LIMIT);
 
   const pendingDeleteObj = pendingDeleteTrialId ? trials.find((t) => t.id === pendingDeleteTrialId) : null;
   const pendingDeleteIdx = pendingDeleteObj ? trials.findIndex((t) => t.id === pendingDeleteObj.id) : -1;
@@ -489,7 +495,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
                 </tr>
               </thead>
               <tbody>
-                ${displayedRawRows.map(({ pt, idx }) => {
+                ${visibleRawRows.map(({ pt, idx }) => {
                   const evts = eventLabelsByIdx.get(idx) || [];
                   const rowBg = evts.length ? evts[0].bg : "";
                   const plotFz = +(pt.fz + (kind === "imtp" && test.imtpAddBodyWeight ? bw * 9.81 : 0)).toFixed(1);
@@ -513,6 +519,18 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
               </tbody>
             </table>
           </div>
+          ${!uiRawOnlyEvents && displayedRawRows.length > RAW_DATA_RENDER_LIMIT ? `
+            <div class="flex-between mt-8" style="padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px;font-size:12px;">
+              <span class="help-text">
+                ${uiRawShowAll
+                  ? `Viser alle <strong>${displayedRawRows.length}</strong> målepunkter i tabellen.`
+                  : `Viser de første <strong>${visibleRawRows.length}</strong> af <strong>${displayedRawRows.length}</strong> målepunkter for hurtig visning (CSV-download indeholder altid alle ${rawSeries.length} punkter).`}
+              </span>
+              <button type="button" id="anToggleRawShowAllBtn" class="btn btn-secondary btn-xs">
+                ${uiRawShowAll ? `Vis kun første ${RAW_DATA_RENDER_LIMIT} rækker` : `Vis alle ${displayedRawRows.length} rækker`}
+              </button>
+            </div>
+          ` : ""}
         </div>
       </div>
     ` : ""}
@@ -575,29 +593,35 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   const executeDeleteTrial = (delId) => {
     const modObj = test.trialsByModule?.[uiSelectedModId];
     if (!modObj || !Array.isArray(modObj.trials)) return;
+    recordTrialTombstone(state, test, delId);
     modObj.trials = modObj.trials.filter((t) => t.id !== delId);
     if (modObj.selectionMode === delId) {
       modObj.selectionMode = "best";
     }
+    const nowMs = Date.now();
     if (modObj.trials.length === 0) {
-      // Nulstil kraftplatform-nøgletal for det slettede modul, så gamle værdier ikke hænger fast på testen
+      // Nulstil kraftplatform-nøgletal + registrér felt-tombstones så slettede kurve-nøgletal ikke vækkes fra andre PC'er
+      const clearedKeys = [];
       for (const f of activeEntry.modDef?.fields || []) {
+        clearedKeys.push(f.key);
         if (test.metrics && f.key in test.metrics) {
           test.metrics[f.key] = null;
         }
       }
-      if (uiSelectedModId === "imtp" && test.metrics) {
+      if (uiSelectedModId === "imtp") {
         ["imtp_imp_100", "imtp_imp_200", "imtp_imp_250"].forEach((k) => {
-          if (k in test.metrics) test.metrics[k] = null;
+          clearedKeys.push(k);
+          if (test.metrics && k in test.metrics) test.metrics[k] = null;
         });
       }
+      recordClearedMetricStamp(test, clearedKeys, nowMs);
     }
     pendingDeleteTrialId = null;
     uiSelectedTrialId = modObj.trials[0]?.id || null;
-    test.updatedAt = Date.now();
-    athlete.updatedAt = Date.now();
+    test.updatedAt = nowMs;
+    athlete.updatedAt = nowMs;
     recomputeTestSessionMetrics(test, state.labSettings);
-    onMutate({ athlete, rerender: true });
+    onMutate({ athlete, syncMeta: true, rerender: true });
   };
 
   const resQrBtn = container.querySelector("#anShowResultIpadQrBtn");
@@ -617,6 +641,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     btn.onclick = () => {
       uiSelectedModId = btn.dataset.pickmod;
       uiSelectedTrialId = null;
+      uiRawShowAll = false;
       pendingDeleteTrialId = null;
       rerender();
     };
@@ -626,6 +651,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     el.onclick = (e) => {
       if (e.target.closest("[data-askdeltrial]")) return;
       uiSelectedTrialId = el.dataset.antrial;
+      uiRawShowAll = false;
       pendingDeleteTrialId = null;
       rerender();
     };
@@ -693,6 +719,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   if (closeRawBtn) {
     closeRawBtn.onclick = () => {
       uiShowRawData = false;
+      uiRawShowAll = false;
       rerender();
     };
   }
@@ -700,6 +727,14 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   if (rawOnlyEvChk) {
     rawOnlyEvChk.onchange = () => {
       uiRawOnlyEvents = rawOnlyEvChk.checked;
+      uiRawShowAll = false;
+      rerender();
+    };
+  }
+  const togRawAllBtn = container.querySelector("#anToggleRawShowAllBtn");
+  if (togRawAllBtn) {
+    togRawAllBtn.onclick = () => {
+      uiRawShowAll = !uiRawShowAll;
       rerender();
     };
   }

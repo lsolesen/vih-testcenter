@@ -1,12 +1,12 @@
 // js/forceplate-live.js — Kraftplatform Live-vindue & Resultat-iPad Scoreboard (v13)
 // Styrer kraftplatform-tests simpelt fra PC'en (vælg person -> åbn .acp-fil -> se kurve med streger + scoreboard)
 // og synkroniserer live til en Resultat-iPad ved platformen, hvor udøveren kan vælge sig selv, rette vægt/højde, se sit seneste resultat & kurve samt se køen af næste løftere!
-import { generateQrSvg } from "./qr-svg.js?v=46";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=46";
-import { getModuleById, recomputeTestSessionMetrics, uid } from "./storage.js?v=46";
-import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=46";
-import { renderForceCurveSvg } from "./charts-svg.js?v=46";
-import { LIVE_COLLECTION } from "./ipad-helper.js?v=46";
+import { generateQrSvg } from "./qr-svg.js?v=51";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=51";
+import { getModuleById, recomputeTestSessionMetrics, recordTrialTombstone, recordClearedMetricStamp, uid } from "./storage.js?v=51";
+import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=51";
+import { renderForceCurveSvg } from "./charts-svg.js?v=51";
+import { LIVE_COLLECTION } from "./ipad-helper.js?v=51";
 
 const FP_SESSIONS_KEY = "force_fp_live_sessions_v1";
 const PUBLIC_BASE_URL_KEY = "force_ipad_public_base_url";
@@ -164,7 +164,19 @@ export async function openSingleResultIpadQrModal({
   moduleId = "",
   onRemoteBioUpdated
 }) {
-  const { sdk, db, config } = await getFirestoreForLiveCapture();
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    alert("📴 Du er offline lige nu (ingen internetforbindelse).\n\nLive Resultat-iPad via QR kræver netværksforbindelse.\n\nKraftplatform-analyse og .acp-kurver på PC'en virker 100% offline.");
+    return;
+  }
+  const { sdk, db, config, isOffline, errorMessage } = await getFirestoreForLiveCapture();
+  if (isOffline) {
+    alert("📴 Du er offline lige nu — Resultat-iPad QR kræver internetforbindelse.");
+    return;
+  }
+  if (errorMessage && (!sdk || !db)) {
+    alert(`Kunne ikke åbne Resultat-iPad forbindelse:\n${errorMessage}`);
+    return;
+  }
   if (!sdk || !db || !config?.apiKey || !config?.projectId) {
     alert("Slå først Firebase Cloud-synkronisering til under ⚙️ Indstillinger → ☁️ Cloud-synkronisering, så Resultat-iPad'en kan hente resultatet live.");
     return;
@@ -188,7 +200,20 @@ export async function openSingleResultIpadQrModal({
   });
 
   const docRef = sdk.doc(db, LIVE_COLLECTION, sessionId);
-  await sdk.setDoc(docRef, JSON.parse(JSON.stringify(payload)), { merge: true });
+  try {
+    await Promise.race([
+      sdk.setDoc(docRef, JSON.parse(JSON.stringify(payload)), { merge: true }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("Firestore svarede ikke inden for 6 sekunder.")), 6000))
+    ]);
+  } catch (err) {
+    const offNow = typeof navigator !== "undefined" && navigator.onLine === false;
+    alert(
+      offNow
+        ? "📴 Du er offline — Resultat-iPad QR kræver internetforbindelse."
+        : `Kunne ikke sende resultat til Firestore:\n${err?.message || err}`
+    );
+    return;
+  }
 
   if (fpHostListeners.has(sessionId)) {
     try { fpHostListeners.get(sessionId)(); } catch {}
@@ -357,8 +382,20 @@ export function openForcePlateLiveArena({
 
   // Push latest scoreboard & queue state to Resultat-iPad in Firestore (if cloud enabled)
   const pushLiveBoardToCloud = async () => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      liveCloudActive = false;
+      return { isOffline: true };
+    }
     try {
-      const { sdk, db, config } = await getFirestoreForLiveCapture();
+      const { sdk, db, config, isOffline, errorMessage } = await getFirestoreForLiveCapture();
+      if (isOffline) {
+        liveCloudActive = false;
+        return { isOffline: true };
+      }
+      if (errorMessage && (!sdk || !db)) {
+        liveCloudActive = false;
+        return { errorMessage };
+      }
       if (!sdk || !db || !config?.apiKey) return null;
       const payload = buildResultSessionPayload({
         sessionId: liveSessionId,
@@ -372,7 +409,10 @@ export function openForcePlateLiveArena({
         state
       });
       const docRef = sdk.doc(db, LIVE_COLLECTION, liveSessionId);
-      await sdk.setDoc(docRef, JSON.parse(JSON.stringify(payload)), { merge: true });
+      await Promise.race([
+        sdk.setDoc(docRef, JSON.parse(JSON.stringify(payload)), { merge: true }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("Timeout mod Firestore")), 5000))
+      ]);
       liveCloudActive = true;
 
       if (!fpHostListeners.has(liveSessionId)) {
@@ -481,6 +521,10 @@ export function openForcePlateLiveArena({
             <div>${generateQrSvg(fullUrl, { pixelSize: 168 })}</div>
           </div>
         `;
+      } else if (cloudInfo?.isOffline || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+        qrBoxHtml = `<div class="lac-baseline-notice warn mb-12">📴 <strong>Du er offline lige nu.</strong> Live deling med Resultat-iPad kræver internetforbindelse — men du kan roligt køre videre og indlæse alle <code>.acp</code>-filer lokalt her i Live-styringen!</div>`;
+      } else if (cloudInfo?.errorMessage) {
+        qrBoxHtml = `<div class="lac-baseline-notice warn mb-12">⚠️ <strong>Kunne ikke kontakte Firestore:</strong> ${esc(cloudInfo.errorMessage)} — dine <code>.acp</code>-filer gemmes fortsat 100% lokalt på PC'en.</div>`;
       } else {
         qrBoxHtml = `<div class="lac-baseline-notice warn mb-12">Slå Firebase Cloud til under ⚙️ Indstillinger → ☁️ Cloud-synkronisering for at dele live med Resultat-iPad'en.</div>`;
       }
@@ -694,12 +738,22 @@ export function openForcePlateLiveArena({
       delB.onclick = (e) => {
         e.stopPropagation();
         if (!curTest?.trialsByModule?.[moduleId]) return;
-        curTest.trialsByModule[moduleId].trials = (curTest.trialsByModule[moduleId].trials || []).filter((t) => t.id !== delB.dataset.fpdeltr);
+        const delId = delB.dataset.fpdeltr;
+        recordTrialTombstone(state, curTest, delId);
+        curTest.trialsByModule[moduleId].trials = (curTest.trialsByModule[moduleId].trials || []).filter((t) => t.id !== delId);
+        const nowMs = Date.now();
+        if (curTest.trialsByModule[moduleId].trials.length === 0) {
+          const clearedKeys = (modDef?.fields || []).map((f) => f.key);
+          for (const fk of clearedKeys) {
+            if (curTest.metrics && fk in curTest.metrics) curTest.metrics[fk] = null;
+          }
+          recordClearedMetricStamp(curTest, clearedKeys, nowMs);
+        }
         selectedTrialId = null;
-        curTest.updatedAt = Date.now();
-        curAth.updatedAt = Date.now();
+        curTest.updatedAt = nowMs;
+        curAth.updatedAt = nowMs;
         recomputeTestSessionMetrics(curTest, state.labSettings);
-        onMutate({ athlete: curAth, rerender: false });
+        onMutate({ athlete: curAth, syncMeta: true, rerender: false });
         if (liveCloudActive) pushLiveBoardToCloud();
         renderArena();
       };

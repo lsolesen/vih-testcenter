@@ -582,8 +582,32 @@
 .cloud-status-dot.syncing {
   background: #f59e0b; /* amber = syncing / awaiting login */
 }
+.cloud-status-dot.offline {
+  background: #f59e0b; /* amber/orange = device offline (saving locally, NOT a Firestore config error) */
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
 .cloud-status-dot.error {
-  background: #ef4444; /* red = offline / error */
+  background: #ef4444; /* red = real Firestore connection / auth / rules error */
+}
+.topbar-offline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1.5px solid #fbbf24;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+.topbar-offline-pill:hover {
+  background: #fef3c7;
+  transform: translateY(-1px);
 }
 
 /* Tester quick-chip pills on Data page */
@@ -3182,6 +3206,10 @@
   border-color: #fcd34d;
   background: linear-gradient(180deg, #fffbeb 0%, #fef3c7 100%);
 }
+.cloud-hero-card.is-offline {
+  border-color: #fcd34d;
+  background: linear-gradient(180deg, #fffbeb 0%, #fef3c7 100%);
+}
 .cloud-hero-card.is-error {
   border-color: #fca5a5;
   background: linear-gradient(180deg, #fef2f2 0%, #fee2e2 100%);
@@ -3218,6 +3246,10 @@
   background: #d97706;
   box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.22);
   animation: cloudBeaconPulse 1s infinite ease-in-out;
+}
+.cloud-hero-card.is-offline .cloud-beacon {
+  background: #f59e0b;
+  box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.22);
 }
 .cloud-hero-card.is-error .cloud-beacon {
   background: #dc2626;

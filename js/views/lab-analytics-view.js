@@ -2,13 +2,13 @@
 // 1. Hold- & Disciplin-sammenligning (Test A vs. Test B, Gennemsnit ± SD, Median, Parret Fremgang & Effektstørrelse Cohen's d, Spaghetti-udviklingskurve, Absolut & Relativt Podium + Komplet Sammenlignings-Matrix med CSV/Excel-eksport!)
 // 2. Tværgående Ranglister & Interaktivt Scatterplot (med disciplin- og holdfilter!)
 // 3. "🔬 Udstyr" (Udstyr, Tester-overblik & Outlier-kvalitetstjek)
-import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=46";
+import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=51";
 import {
   renderScatterPlotSvg,
   renderTeamTrajectorySvg,
   renderTeamImprovementBarsSvg,
   renderDistributionBellSvg
-} from "../charts-svg.js?v=46";
+} from "../charts-svg.js?v=51";
 
 let labMode = "cross"; // 'cross' | 'qc'
 let crossSubTab = "team_compare"; // 'team_compare' | 'leaderboards_scatter'
@@ -36,12 +36,17 @@ let matrixOnlySharedProtocols = false;
 let matrixVisibleModIds = null; // null = auto all modules with data in filtered pool
 let matrixSortCol = "name"; // 'name' | `${fieldKey}__t1` | `${fieldKey}__t2` | `${fieldKey}__pct`
 let matrixSortAsc = true;
+const MATRIX_RENDER_STEP = 60;
+let matrixRenderLimit = MATRIX_RENDER_STEP;
 
 // Sub-tab 2: Scatterplot & QC state
 let scatterXKey = "weightKg";
 let scatterYKey = "cmj_mat_height";
+let scatterActivated = false;
 let activeOutlierFlag = "all";
 let showQcResolved = false;
+const QC_RENDER_STEP = 50;
+let qcRenderLimit = QC_RENDER_STEP;
 let distRefMode = "database"; // "database" | "official"
 
 // Officielle / anerkendte referenceniveauer for unge idrætsudøvere (efterskole / ungdomselite, opdelt på køn)
@@ -309,9 +314,30 @@ export function renderLabAnalyticsView({
     }
   }
 
-  // Discover distinct Test Rounds OR Season Sequence Slots (Test #1 Opstart -> Test #2 -> Seneste) across the filtered athletes!
+  // Scope-krav til sammenligning & SVG: Man kan ikke sammenligne "alt mod alt" på tværs af hele databasen uden at vælge hold/disciplin først!
+  const hasAnyTopFilter = Boolean(
+    filterTag ||
+    filterDisciplineId ||
+    filterTeamCategory ||
+    filterCategory ||
+    filterSex ||
+    filterSearch.trim()
+  );
+  const isRoundsScopeReady = cmpAxisMode === "rounds"
+    ? Boolean(filterTag)
+    : cmpAxisMode === "sequence"
+    ? Boolean(filterTag || filterDisciplineId || filterTeamCategory)
+    : false;
+  const shouldRenderScatterSvg = Boolean(scatterActivated || hasAnyTopFilter);
+
+  // Hurtig-liste med de 12 nyeste hold til 1-kliks valg når brugeren endnu ikke har valgt et sammenlignings-scope
+  const quickPickTeams = [...teamsMatchingTop]
+    .sort((a, b) => String(b.createdAt || b.name || "").localeCompare(String(a.createdAt || a.name || ""), "da"))
+    .slice(0, 12);
+
+  // Discover distinct Test Rounds OR Season Sequence Slots (Test #1 Opstart -> Test #2 -> Seneste) ONLY when comparison scope is chosen!
   const roundsMap = new Map();
-  if (cmpAxisMode === "sequence") {
+  if (labMode === "cross" && crossSubTab !== "leaderboards_scatter" && isRoundsScopeReady && cmpAxisMode === "sequence") {
     for (const ath of filteredAthletes) {
       const validT = (ath.tests || []).filter((t) => !t.invalidTest).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
       validT.forEach((t, idx) => {
@@ -334,7 +360,7 @@ export function renderLabAnalyticsView({
         lObj.byAthId.set(ath.id, validT[validT.length - 1]);
       }
     }
-  } else {
+  } else if (labMode === "cross" && crossSubTab !== "leaderboards_scatter" && isRoundsScopeReady) {
     for (const { ath, test } of records) {
       const rawLbl = (test.roundLabel || test.name || "Test #1").trim();
       const key = rawLbl.toLowerCase();
@@ -522,8 +548,8 @@ export function renderLabAnalyticsView({
   const flatMatrixFields = [];
   matrixGroups.forEach((g) => g.fields.forEach((f) => flatMatrixFields.push(f)));
 
-  // Build matrix athlete rows
-  const matrixAthleteRows = filteredAthletes.map((ath) => {
+  // Build matrix athlete rows ONLY when a comparison scope is actively selected
+  const matrixAthleteRows = (!isRoundsScopeReady || labMode !== "cross") ? [] : filteredAthletes.map((ath) => {
     const t1 = roundA ? roundA.byAthId.get(ath.id) : null;
     const t2 = isTwoDistinctRounds && roundB ? roundB.byAthId.get(ath.id) : null;
     const cells = {};
@@ -614,7 +640,8 @@ export function renderLabAnalyticsView({
 
   const scatterPts = [];
   const usedAthScatter = new Set();
-  for (const rec of records) {
+  const runScatterPoints = labMode === "cross" && crossSubTab === "leaderboards_scatter" && shouldRenderScatterSvg;
+  for (const rec of (runScatterPoints ? records : [])) {
     if (bestPerPerson && usedAthScatter.has(rec.ath.id)) continue;
     const xv = getScatterVal(rec, scatterXKey);
     const yv = getScatterVal(rec, scatterYKey);
@@ -728,12 +755,11 @@ export function renderLabAnalyticsView({
     }
   }
 
-  // Cohort-vs-Cohort (Hold A vs. Hold B) comparison across teams in the selected discipline (or all teams)
+  // Cohort-vs-Cohort (Hold A vs. Hold B): kræv aktivt valg af Hold A og Hold B frem for at vælge to tilfældige hold automatisk
   const cohortCandidateTags = knownGroups.length ? knownGroups : (state.labSettings?.knownGroups || []);
-  if (!cmpTeamATag || !cohortCandidateTags.includes(cmpTeamATag)) cmpTeamATag = cohortCandidateTags[0] || "";
-  if (!cmpTeamBTag || !cohortCandidateTags.includes(cmpTeamBTag)) {
-    cmpTeamBTag = cohortCandidateTags.length >= 2 ? cohortCandidateTags[1] : (cohortCandidateTags[0] || "");
-  }
+  if (cmpTeamATag && !cohortCandidateTags.includes(cmpTeamATag)) cmpTeamATag = "";
+  if (cmpTeamBTag && !cohortCandidateTags.includes(cmpTeamBTag)) cmpTeamBTag = "";
+  const isCohortsScopeReady = Boolean(cmpAxisMode === "cohorts" && cmpTeamATag && cmpTeamBTag);
 
   const pickCohortValueForAthlete = (ath, fieldDef) => {
     const validT = (ath.tests || []).filter((t) => !t.invalidTest).sort((a, b) => (a.date || "").localeCompare(b.date || ""));
@@ -824,6 +850,46 @@ export function renderLabAnalyticsView({
 
   const rerenderSelf = () => renderLabAnalyticsView({ container, state, onSelectAthleteTest, onToggleInvalidTest, onToggleApproveQcTest, onClosePage });
 
+  const renderScopePromptCardHtml = (modeHint = "team") => `
+    <div class="card mb-12" style="border:1.5px dashed #93c5fd;background:linear-gradient(180deg,#f8fafc 0%,#f0f9ff 100%);">
+      <div class="card-body" style="padding:20px;">
+        <h2 style="margin:0 0 6px;font-size:16.5px;color:#0f1d2d;">
+          🎯 Vælg hvad du vil sammenligne først
+        </h2>
+        <p class="help-text" style="font-size:13px;max-width:760px;margin-bottom:14px;">
+          ${modeHint === "rounds"
+            ? "For at sammenligne <strong>specifikke testrunder</strong> uden at blande årgange og testprotokoller sammen, skal du vælge <strong>ét hold</strong> i filteret øverst — eller klikke direkte på et hold herunder:"
+            : "Vælg et <strong>hold</strong> (eller en <strong>disciplin / holdkategori</strong> til sæson-trin på tværs af årgange), så grafer og sammenligningstabel kun beregnes for sammenlignelige udøvere:"}
+        </p>
+
+        ${quickPickTeams.length ? `
+          <div style="margin-bottom:12px;">
+            <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#0f5c8a;margin-bottom:6px;">🏟️ Hurtigvalg — Hold (${quickPickTeams.length}${teamsMatchingTop.length > quickPickTeams.length ? ` nyeste af ${teamsMatchingTop.length}` : ""}):</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${quickPickTeams.map((tm) => {
+                const d = getDisciplineById(tm.disciplineId, state.labSettings);
+                return `<button type="button" class="btn btn-secondary btn-xs" data-quickpick-tag="${esc(tm.tag || tm.name)}" style="font-weight:700;">${esc(d?.emoji || "🏟️")} ${esc(tm.name)}</button>`;
+              }).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        ${disciplines.length ? `
+          <div>
+            <div style="font-size:11px;font-weight:800;text-transform:uppercase;color:#475569;margin-bottom:6px;">🔄 Eller sammenlign Sæson-trin (Opstart → Seneste) inden for én disciplin:</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${disciplines.map((d) => `
+                <button type="button" class="btn btn-ghost btn-xs" data-quickpick-discseq="${esc(d.id)}" style="border:1px solid #cbd5e1;background:#ffffff;font-weight:700;">
+                  ${esc(d.emoji || "🏅")} ${esc(d.name)} (Sæson-trin)
+                </button>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+      </div>
+    </div>
+  `;
+
   container.innerHTML = `
     <!-- Sticky Unified Filter Deck (with Discipline + Hold/Årgang + Køn + Søg) -->
     <div class="sticky-hub-deck">
@@ -905,10 +971,12 @@ export function renderLabAnalyticsView({
           ${cmpAxisMode === "cohorts" ? `
             <div class="ana-round-vs-bar">
               <select id="anaCohortTeamASel" class="ana-round-sel">
+                <option value="" ${!cmpTeamATag ? "selected" : ""}>Vælg Hold A...</option>
                 ${cohortCandidateTags.map((tg) => `<option value="${esc(tg)}" ${tg === cmpTeamATag ? "selected" : ""}>Hold A: ${esc(tg)}</option>`).join("")}
               </select>
               <span class="ana-vs-badge">VS.</span>
               <select id="anaCohortTeamBSel" class="ana-round-sel">
+                <option value="" ${!cmpTeamBTag ? "selected" : ""}>Vælg Hold B...</option>
                 ${cohortCandidateTags.map((tg) => `<option value="${esc(tg)}" ${tg === cmpTeamBTag ? "selected" : ""}>Hold B: ${esc(tg)}</option>`).join("")}
               </select>
               <select id="anaCohortStageSel" class="ana-round-sel" style="min-width:160px;background:rgba(56,189,248,0.18);border-color:#38bdf8;">
@@ -950,6 +1018,16 @@ export function renderLabAnalyticsView({
       </div>
 
       ${cmpAxisMode === "cohorts" ? (() => {
+        if (!isCohortsScopeReady) {
+          return `
+            <div class="card mb-12" style="border:1.5px dashed #93c5fd;background:#f8fafc;">
+              <div class="card-body" style="padding:18px;">
+                <strong style="font-size:14.5px;color:#0f1d2d;">🏟️ Vælg både Hold A og Hold B ovenfor for at starte årgangs-duellen</strong>
+                <div class="help-text mt-4">Appen sammenligner derefter automatisk alle fælles testparametre mellem de to hold uden at blande forskellige protokoller sammen.</div>
+              </div>
+            </div>
+          `;
+        }
         const sharedCnt = cohortComparisonRows.filter((r) => r.bothHave).length;
         const diffProtoCnt = cohortComparisonRows.length - sharedCnt;
         return `
@@ -1004,7 +1082,9 @@ export function renderLabAnalyticsView({
         `;
       })() : ""}
 
-      ${cmpAxisMode !== "cohorts" ? `
+      ${cmpAxisMode !== "cohorts" && !isRoundsScopeReady ? renderScopePromptCardHtml(cmpAxisMode) : ""}
+
+      ${cmpAxisMode !== "cohorts" && isRoundsScopeReady ? `
 
       <!-- KPI SUMMARY STRIP FOR FOCUS METRIC -->
       <div class="ana-kpi-grid mb-12">
@@ -1259,7 +1339,9 @@ export function renderLabAnalyticsView({
         </div>
 
         <div class="card-body" style="padding:0;">
-          ${flatMatrixFields.length && matrixAthleteRows.length ? `
+          ${!isRoundsScopeReady ? `
+            <div style="padding:14px;">${renderScopePromptCardHtml(cmpAxisMode)}</div>
+          ` : flatMatrixFields.length && matrixAthleteRows.length ? `
             <div class="cmp-matrix-wrap">
               <table class="cmp-matrix-table">
                 <thead>
@@ -1290,7 +1372,7 @@ export function renderLabAnalyticsView({
                   </tr>
                 </thead>
                 <tbody>
-                  ${matrixAthleteRows.map((row) => `
+                  ${matrixAthleteRows.slice(0, matrixRenderLimit).map((row) => `
                     <tr>
                       <td class="sticky-col">
                         <button type="button" class="user-name-link" style="font-size:12.5px;padding:0;" data-jump-ath="${esc(row.ath.id)}" data-jump-tst="${esc(row.t2?.id || row.t1?.id || "")}">
@@ -1362,6 +1444,19 @@ export function renderLabAnalyticsView({
                 </tfoot>
               </table>
             </div>
+            ${matrixAthleteRows.length > matrixRenderLimit ? `
+              <div class="flex-between" style="padding:10px 14px;background:#f8fafc;border-top:1px solid #cbd5e1;gap:10px;flex-wrap:wrap;">
+                <span class="help-text">
+                  Viser <strong>${matrixRenderLimit}</strong> af <strong>${matrixAthleteRows.length}</strong> udøvere i tabellen (gennemsnit/SD i bunden samt CSV-eksport dækker alle ${matrixAthleteRows.length} udøvere).
+                </span>
+                <div class="btn-group">
+                  <button type="button" id="matShowMoreRowsBtn" class="btn btn-secondary btn-xs">
+                    Vis ${Math.min(MATRIX_RENDER_STEP, matrixAthleteRows.length - matrixRenderLimit)} flere
+                  </button>
+                  <button type="button" id="matShowAllRowsBtn" class="btn btn-ghost btn-xs">Vis alle (${matrixAthleteRows.length})</button>
+                </div>
+              </div>
+            ` : ""}
           ` : `<div style="padding:16px;" class="help-text">Ingen målinger matcher de valgte filtre / kolonner endnu.</div>`}
         </div>
       </div>
@@ -1427,11 +1522,24 @@ export function renderLabAnalyticsView({
           </div>
         </div>
         <div class="card-body" style="position:relative;" id="scatterPlotBox">
-          ${renderScatterPlotSvg(scatterPts, {
-            xLabel: scatterAvailableAxes.find((a) => a.key === scatterXKey)?.label || scatterXKey,
-            yLabel: scatterAvailableAxes.find((a) => a.key === scatterYKey)?.label || scatterYKey
-          })}
-          <div id="scatterTooltip" class="scatter-hover-tooltip hidden"></div>
+          ${shouldRenderScatterSvg ? `
+            ${renderScatterPlotSvg(scatterPts, {
+              xLabel: scatterAvailableAxes.find((a) => a.key === scatterXKey)?.label || scatterXKey,
+              yLabel: scatterAvailableAxes.find((a) => a.key === scatterYKey)?.label || scatterYKey
+            })}
+            <div id="scatterTooltip" class="scatter-hover-tooltip hidden"></div>
+          ` : `
+            <div style="padding:18px;border:1.5px dashed #cbd5e1;border-radius:10px;background:#f8fafc;">
+              <strong style="font-size:14px;color:#0f1d2d;">📈 Vælg et hold/disciplin i filteret øverst — eller vælg en sammenhæng herunder for at tegne scatterplottet:</strong>
+              <div class="help-text mt-4 mb-10">Så undgår browseren at optegne over 1.000 SVG-punkter, før du har valgt, hvad du vil undersøge.</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary btn-xs" id="scatActivateNowBtn">📈 Tegn scatterplot (${esc(scatterAvailableAxes.find((a) => a.key === scatterXKey)?.label || scatterXKey)} vs. ${esc(scatterAvailableAxes.find((a) => a.key === scatterYKey)?.label || scatterYKey)})</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-scatpreset="weightKg|imtp_max_force_n">⚖️ Vægt vs. IMTP Max Force</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-scatpreset="cmj_mat_height|sprint_5m">⚡ CMJ (måtte) vs. 5m Sprint</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-scatpreset="imtp_rel_strength|cmj_fp_height">💪 IMTP Rel. Styrke vs. CMJ (KP)</button>
+              </div>
+            </div>
+          `}
         </div>
       </div>
     ` : `
@@ -1475,7 +1583,7 @@ export function renderLabAnalyticsView({
           </div>
         </div>
         <div class="card-body">
-          ${qcVisibleItems.map((o) => {
+          ${qcVisibleItems.slice(0, qcRenderLimit).map((o) => {
             const isBad = !!o.test.invalidTest;
             const isOk = !!o.test.qcApproved && !isBad;
             const gt = o.ath.profile?.groupTag || (o.ath.profile?.tags || [])[0] || "";
@@ -1508,6 +1616,15 @@ export function renderLabAnalyticsView({
               </div>
             `;
           }).join("") || `<p class="help-text">Ingen åbne afvigelser fundet med de nuværende filtre.</p>`}
+          ${qcVisibleItems.length > qcRenderLimit ? `
+            <div class="flex-between mt-10" style="padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;gap:10px;flex-wrap:wrap;">
+              <span class="help-text">Viser <strong>${qcRenderLimit}</strong> af <strong>${qcVisibleItems.length}</strong> kvalitets-advarsler.</span>
+              <div class="btn-group">
+                <button type="button" id="qcShowMoreBtn" class="btn btn-secondary btn-xs">Vis ${Math.min(QC_RENDER_STEP, qcVisibleItems.length - qcRenderLimit)} flere</button>
+                <button type="button" id="qcShowAllBtn" class="btn btn-ghost btn-xs">Vis alle (${qcVisibleItems.length})</button>
+              </div>
+            </div>
+          ` : ""}
         </div>
       </div>
     `}
@@ -1518,6 +1635,11 @@ export function renderLabAnalyticsView({
     btn.onclick = () => { crossSubTab = btn.dataset.anasub; rerenderSelf(); };
   });
 
+  const resetRenderCaps = () => {
+    matrixRenderLimit = MATRIX_RENDER_STEP;
+    qcRenderLimit = QC_RENDER_STEP;
+  };
+
   const labTcEl = container.querySelector("#labTeamCatSel");
   if (labTcEl) {
     labTcEl.onchange = (e) => {
@@ -1525,6 +1647,7 @@ export function renderLabAnalyticsView({
       cmpRoundAKey = "";
       cmpRoundBKey = "";
       matrixVisibleModIds = null;
+      resetRenderCaps();
       rerenderSelf();
     };
   }
@@ -1533,6 +1656,7 @@ export function renderLabAnalyticsView({
     cmpRoundAKey = "";
     cmpRoundBKey = "";
     matrixVisibleModIds = null;
+    resetRenderCaps();
     rerenderSelf();
   };
   container.querySelector("#labTagSel").onchange = (e) => {
@@ -1540,11 +1664,40 @@ export function renderLabAnalyticsView({
     cmpRoundAKey = "";
     cmpRoundBKey = "";
     matrixVisibleModIds = null;
+    resetRenderCaps();
     rerenderSelf();
   };
-  container.querySelector("#labCatSel").onchange = (e) => { filterCategory = e.target.value; cmpRoundAKey = ""; cmpRoundBKey = ""; rerenderSelf(); };
-  container.querySelector("#labSexSel").onchange = (e) => { filterSex = e.target.value; rerenderSelf(); };
-  container.querySelector("#labSearchInp").oninput = (e) => { filterSearch = e.target.value; rerenderSelf(); };
+  container.querySelector("#labCatSel").onchange = (e) => { filterCategory = e.target.value; cmpRoundAKey = ""; cmpRoundBKey = ""; resetRenderCaps(); rerenderSelf(); };
+  container.querySelector("#labSexSel").onchange = (e) => { filterSex = e.target.value; resetRenderCaps(); rerenderSelf(); };
+  container.querySelector("#labSearchInp").oninput = (e) => { filterSearch = e.target.value; resetRenderCaps(); rerenderSelf(); };
+
+  container.querySelectorAll("[data-quickpick-tag]").forEach((btn) => {
+    btn.onclick = () => {
+      filterTag = btn.dataset.quickpickTag || "";
+      cmpRoundAKey = "";
+      cmpRoundBKey = "";
+      matrixVisibleModIds = null;
+      resetRenderCaps();
+      rerenderSelf();
+    };
+  });
+  container.querySelectorAll("[data-quickpick-discseq]").forEach((btn) => {
+    btn.onclick = () => {
+      filterDisciplineId = btn.dataset.quickpickDiscseq || "";
+      filterTag = "";
+      cmpAxisMode = "sequence";
+      cmpRoundAKey = "";
+      cmpRoundBKey = "";
+      matrixVisibleModIds = null;
+      resetRenderCaps();
+      rerenderSelf();
+    };
+  });
+
+  const matMoreBtn = container.querySelector("#matShowMoreRowsBtn");
+  if (matMoreBtn) matMoreBtn.onclick = () => { matrixRenderLimit += MATRIX_RENDER_STEP; rerenderSelf(); };
+  const matAllBtn = container.querySelector("#matShowAllRowsBtn");
+  if (matAllBtn) matAllBtn.onclick = () => { matrixRenderLimit = matrixAthleteRows.length + MATRIX_RENDER_STEP; rerenderSelf(); };
 
   const bpChk = container.querySelector("#labBestPerPersonChk");
   if (bpChk) bpChk.onchange = () => { bestPerPerson = bpChk.checked; rerenderSelf(); };
@@ -1706,9 +1859,21 @@ export function renderLabAnalyticsView({
 
   // Scatter & QC controls
   const sx = container.querySelector("#scatXSel");
-  if (sx) sx.onchange = () => { scatterXKey = sx.value; rerenderSelf(); };
+  if (sx) sx.onchange = () => { scatterXKey = sx.value; scatterActivated = true; rerenderSelf(); };
   const sy = container.querySelector("#scatYSel");
-  if (sy) sy.onchange = () => { scatterYKey = sy.value; rerenderSelf(); };
+  if (sy) sy.onchange = () => { scatterYKey = sy.value; scatterActivated = true; rerenderSelf(); };
+
+  const scatActBtn = container.querySelector("#scatActivateNowBtn");
+  if (scatActBtn) scatActBtn.onclick = () => { scatterActivated = true; rerenderSelf(); };
+  container.querySelectorAll("[data-scatpreset]").forEach((btn) => {
+    btn.onclick = () => {
+      const [px, py] = String(btn.dataset.scatpreset || "").split("|");
+      if (px && scatterAvailableAxes.some((a) => a.key === px)) scatterXKey = px;
+      if (py && scatterAvailableAxes.some((a) => a.key === py)) scatterYKey = py;
+      scatterActivated = true;
+      rerenderSelf();
+    };
+  });
 
   container.querySelectorAll("[data-jump-ath]").forEach((el) => {
     el.onclick = () => onSelectAthleteTest && onSelectAthleteTest(el.dataset.jumpAth, el.dataset.jumpTst || null);
@@ -1716,12 +1881,17 @@ export function renderLabAnalyticsView({
 
   const qcResChk = container.querySelector("#qcShowResolvedChk");
   if (qcResChk) {
-    qcResChk.onchange = () => { showQcResolved = qcResChk.checked; rerenderSelf(); };
+    qcResChk.onchange = () => { showQcResolved = qcResChk.checked; qcRenderLimit = QC_RENDER_STEP; rerenderSelf(); };
   }
 
   container.querySelectorAll("[data-oflag]").forEach((btn) => {
-    btn.onclick = () => { activeOutlierFlag = btn.dataset.oflag; rerenderSelf(); };
+    btn.onclick = () => { activeOutlierFlag = btn.dataset.oflag; qcRenderLimit = QC_RENDER_STEP; rerenderSelf(); };
   });
+
+  const qcMoreBtn = container.querySelector("#qcShowMoreBtn");
+  if (qcMoreBtn) qcMoreBtn.onclick = () => { qcRenderLimit += QC_RENDER_STEP; rerenderSelf(); };
+  const qcAllBtn = container.querySelector("#qcShowAllBtn");
+  if (qcAllBtn) qcAllBtn.onclick = () => { qcRenderLimit = qcVisibleItems.length + QC_RENDER_STEP; rerenderSelf(); };
 
   container.querySelectorAll("[data-tog-ok-ath]").forEach((btn) => {
     btn.onclick = () => {

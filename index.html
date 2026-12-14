@@ -14,11 +14,11 @@
   <link rel="apple-touch-icon" href="assets/pwa-icon.svg" />
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
-  <link rel="stylesheet" href="css/base.css?v=46" />
-  <link rel="stylesheet" href="css/layout.css?v=46" />
-  <link rel="stylesheet" href="css/components.css?v=46" />
-  <link rel="stylesheet" href="css/charts.css?v=46" />
-  <link rel="stylesheet" href="css/feedback-print.css?v=46" media="all" />
+  <link rel="stylesheet" href="css/base.css?v=51" />
+  <link rel="stylesheet" href="css/layout.css?v=51" />
+  <link rel="stylesheet" href="css/components.css?v=51" />
+  <link rel="stylesheet" href="css/charts.css?v=51" />
+  <link rel="stylesheet" href="css/feedback-print.css?v=51" media="all" />
   <!-- SheetJS for CSV / Excel team roster import & html2canvas for PNG export -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" defer></script>
@@ -53,7 +53,7 @@
             autocomplete="off"
             aria-label="Søg eller vælg udøver"
           />
-          <button type="button" id="athleteDropdownToggleBtn" class="athlete-dd-btn" aria-label="Åbn liste over udøvere" title="Vis alle udøvere">▾</button>
+          <button type="button" id="athleteDropdownToggleBtn" class="athlete-dd-btn" aria-label="Åbn liste over udøvere" title="Vis de 30 seneste udøvere (skriv i feltet for at søge blandt alle)">▾</button>
           <div id="athleteDropdownMenu" class="athlete-dd-menu hidden" role="listbox"></div>
         </div>
         <button
@@ -87,6 +87,12 @@
         <button type="button" id="openEquipQcPageBtn" class="btn btn-secondary btn-sm topbar-nav-btn" title="Udstyrsoverblik, tester-overblik og outlier-tjek">
           🔬 Udstyr
         </button>
+        <button
+          type="button"
+          id="topbarOfflineBadge"
+          class="topbar-offline-pill hidden no-print"
+          title="Ingen internetforbindelse — alle indtastninger og .acp-kurver gemmes sikkert lokalt på computeren"
+        >📴 Offline · gemmer lokalt</button>
         <button
           type="button"
           id="openCloudModalBtn"
@@ -271,7 +277,7 @@
         <div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <h2 style="margin:0;">⚙️ Generelle indstillinger</h2>
-            <span class="badge badge-neutral mono">v46</span>
+            <span class="badge badge-neutral mono">v51</span>
           </div>
           <div class="help-text mt-4">Backup, rapport-logo, Firebase Cloud (<code>force_workspaces</code>) &amp; Papirkurv</div>
         </div>
@@ -393,6 +399,8 @@
           </div>
         </div>
 
+        <div id="cloudSizeWarningsBox" class="hidden mb-12" style="background:#fffbeb;border:1.5px solid #f59e0b;border-radius:10px;padding:10px 12px;font-size:12.5px;color:#78350f;"></div>
+
         <div class="cloud-switch-row mb-12">
           <label class="checkbox-inline" style="font-size:13.5px;font-weight:800;color:#0f1d2d;">
             <input type="checkbox" id="cloudEnableToggle" />
@@ -458,6 +466,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/app.js?v=46"></script>
+  <script type="module" src="js/app.js?v=51"></script>
 </body>
 </html>

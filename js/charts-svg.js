@@ -1,5 +1,5 @@
 // js/charts-svg.js — Biomekaniske SVG-grafer med visuelle analyse-streger (IMTP RFD, CMJ faser, DJ kontakt/svæv), Sparklines & Scatterplots
-import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=46";
+import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=51";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -341,7 +341,8 @@ export function renderTeamTrajectorySvg(roundsSeries, {
   dec = 1,
   dir = "higher",
   width = 640,
-  height = 290
+  height = 290,
+  maxSpaghettiAthletes = 100
 } = {}) {
   // roundsSeries: [{ key, label, mean, sd, median, min, max, n, athleteVals: [{ id, name, val }] }]
   const validRounds = (roundsSeries || []).filter((r) => r.n > 0 && typeof r.mean === "number");
@@ -400,20 +401,25 @@ export function renderTeamTrajectorySvg(roundsSeries, {
   });
 
   let spaghettiSvg = "";
-  for (const [athId, info] of byAth.entries()) {
-    if (info.pts.length >= 2) {
-      const firstV = info.pts[0].val;
-      const lastV = info.pts[info.pts.length - 1].val;
-      const improved = dir === "lower" ? lastV < firstV : dir === "higher" ? lastV > firstV : true;
-      const col = improved ? "#16a34a" : "#94a3b8";
-      const poly = info.pts.map((p) => `${xOf(p.rIdx).toFixed(1)},${yOf(p.val).toFixed(1)}`).join(" ");
-      spaghettiSvg += `<polyline fill="none" stroke="${col}" stroke-width="1.35" stroke-opacity="0.34" points="${poly}"/>`;
+  const omitSpaghetti = byAth.size > maxSpaghettiAthletes;
+  if (!omitSpaghetti) {
+    for (const [athId, info] of byAth.entries()) {
+      if (info.pts.length >= 2) {
+        const firstV = info.pts[0].val;
+        const lastV = info.pts[info.pts.length - 1].val;
+        const improved = dir === "lower" ? lastV < firstV : dir === "higher" ? lastV > firstV : true;
+        const col = improved ? "#16a34a" : "#94a3b8";
+        const poly = info.pts.map((p) => `${xOf(p.rIdx).toFixed(1)},${yOf(p.val).toFixed(1)}`).join(" ");
+        spaghettiSvg += `<polyline fill="none" stroke="${col}" stroke-width="1.35" stroke-opacity="0.34" points="${poly}"/>`;
+      }
+      for (const p of info.pts) {
+        spaghettiSvg += `
+          <circle class="team-traj-dot" data-athid="${esc(athId)}" data-tip="${esc(`${info.name} (${p.rLabel}): ${p.val.toFixed(dec).replace(".", ",")} ${unit}`)}" cx="${xOf(p.rIdx).toFixed(1)}" cy="${yOf(p.val).toFixed(1)}" r="3.6" fill="#0284c7" fill-opacity="0.55" style="cursor:pointer;"/>
+        `;
+      }
     }
-    for (const p of info.pts) {
-      spaghettiSvg += `
-        <circle class="team-traj-dot" data-athid="${esc(athId)}" data-tip="${esc(`${info.name} (${p.rLabel}): ${p.val.toFixed(dec).replace(".", ",")} ${unit}`)}" cx="${xOf(p.rIdx).toFixed(1)}" cy="${yOf(p.val).toFixed(1)}" r="3.6" fill="#0284c7" fill-opacity="0.55" style="cursor:pointer;"/>
-      `;
-    }
+  } else {
+    spaghettiSvg = `<text x="${padL + 8}" y="${padT + 14}" font-size="10.2" font-weight="700" fill="#64748b">Viser Gennemsnit ± SD (${byAth.size} udøvere — vælg et enkelt hold for individuelle elev-streger)</text>`;
   }
 
   // Bold Team Mean Curve + Labels

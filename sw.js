@@ -1,44 +1,53 @@
-// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v46)
-const APP_VERSION = "v46";
-const CACHE_NAME = "force-spring-test-lab-v46";
+// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v51 — med Graceful Offline & CDN Runtime-Cache)
+const APP_VERSION = "v51";
+const CACHE_NAME = "force-spring-test-lab-v51";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
   "./assets/pwa-icon.svg",
-  "./css/base.css?v=46",
-  "./css/layout.css?v=46",
-  "./css/components.css?v=46",
-  "./css/charts.css?v=46",
-  "./css/feedback-print.css?v=46",
-  "./js/app.js?v=46",
-  "./js/storage.js?v=46",
-  "./js/acp-parser.js?v=46",
-  "./js/charts-svg.js?v=46",
-  "./js/cloud-sync.js?v=46",
-  "./js/ipad-helper.js?v=46",
-  "./js/focus-guard.js?v=46",
-  "./js/qr-svg.js?v=46",
-  "./js/dnd-sortable.js?v=46",
-  "./js/ezejump-importer.js?v=46",
-  "./js/tester-combo.js?v=46",
-  "./js/forceplate-live.js?v=46",
-  "./js/views/data-view.js?v=46",
-  "./js/views/analysis-view.js?v=46",
-  "./js/views/profile-view.js?v=46",
-  "./js/views/overview-report-view.js?v=46",
-  "./js/views/teams-floor-view.js?v=46",
-  "./js/views/lab-analytics-view.js?v=46",
-  "./js/views/tests-hub-view.js?v=46",
-  "./js/views/users-view.js?v=46"
+  "./assets/logo.svg",
+  "./css/base.css?v=51",
+  "./css/layout.css?v=51",
+  "./css/components.css?v=51",
+  "./css/charts.css?v=51",
+  "./css/feedback-print.css?v=51",
+  "./js/app.js?v=51",
+  "./js/storage.js?v=51",
+  "./js/acp-parser.js?v=51",
+  "./js/charts-svg.js?v=51",
+  "./js/cloud-sync.js?v=51",
+  "./js/ipad-helper.js?v=51",
+  "./js/focus-guard.js?v=51",
+  "./js/qr-svg.js?v=51",
+  "./js/dnd-sortable.js?v=51",
+  "./js/ezejump-importer.js?v=51",
+  "./js/tester-combo.js?v=51",
+  "./js/forceplate-live.js?v=51",
+  "./js/views/data-view.js?v=51",
+  "./js/views/analysis-view.js?v=51",
+  "./js/views/profile-view.js?v=51",
+  "./js/views/overview-report-view.js?v=51",
+  "./js/views/teams-floor-view.js?v=51",
+  "./js/views/lab-analytics-view.js?v=51",
+  "./js/views/tests-hub-view.js?v=51",
+  "./js/views/users-view.js?v=51"
 ];
 
+// Tilladte statiske CDN-biblioteker (SheetJS til .xlsx, html2canvas til PNG, og statiske Firebase SDK JS-moduler)
+// NB: Aldrig Firestore API-trafik (firestore.googleapis.com), kun uforanderlige versionerede JS-biblioteker!
+function isCacheableStaticCdn(url) {
+  if (url.protocol !== "https:") return false;
+  if (url.hostname === "cdn.sheetjs.com" && url.pathname.endsWith(".js")) return true;
+  if (url.hostname === "cdn.jsdelivr.net" && url.pathname.includes("html2canvas")) return true;
+  if (url.hostname === "www.gstatic.com" && url.pathname.startsWith("/firebasejs/") && url.pathname.endsWith(".js")) return true;
+  return false;
+}
+
 self.addEventListener("install", (event) => {
-  // Activate immediately without blocking on 30 file downloads; warm cache in background
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      // Warm critical shell first, rest asynchronously
       return Promise.all(
         ["./", "./index.html"].map((url) =>
           fetch(new Request(url, { cache: "reload" }))
@@ -83,9 +92,28 @@ self.addEventListener("fetch", (event) => {
   if (!req || req.method !== "GET") return;
   let url;
   try { url = new URL(req.url); } catch { return; }
-  if (url.origin !== self.location.origin || !/^https?:$/.test(url.protocol)) return;
+  if (!/^https?:$/.test(url.protocol)) return;
   if (req.cache === "only-if-cached" && req.mode !== "same-origin") return;
 
+  // 1) Versionerede eksterne CDN-moduler (SheetJS, html2canvas, Firebase JS SDK): Cache-First med netværks-fallback
+  if (url.origin !== self.location.origin) {
+    if (!isCacheableStaticCdn(url)) return;
+    event.respondWith(
+      caches.match(req).then((cachedResp) => {
+        if (cachedResp) return cachedResp;
+        return fetch(req).then((netResp) => {
+          if (netResp && (netResp.ok || netResp.type === "opaque")) {
+            const copy = netResp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return netResp;
+        });
+      })
+    );
+    return;
+  }
+
+  // 2) Egne app-filer (Network-First med garanteret Offline Cache-Fallback)
   const isHtmlNav = req.mode === "navigate" || url.pathname.endsWith(".html") || url.pathname.endsWith("/");
   const isAppAsset = url.pathname.endsWith(".js") || url.pathname.endsWith(".css");
 
@@ -111,7 +139,11 @@ self.addEventListener("fetch", (event) => {
           const fallback = await caches.match("./index.html", { ignoreSearch: true });
           if (fallback) return fallback;
         }
-        throw new Error("Offline");
+        return new Response("Offline — ressource ikke fundet i lokal PWA-cache.", {
+          status: 503,
+          statusText: "Offline",
+          headers: { "Content-Type": "text/plain; charset=utf-8" }
+        });
       })
   );
 });

@@ -20,13 +20,15 @@ import {
   COMMON_JUMP_REACH_PRESETS,
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle,
+  recordClearedMetricStamp,
+  clearFieldTombstoneOnSet,
   uid
-} from "../storage.js?v=46";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
-import { attachDragSort } from "../dnd-sortable.js?v=46";
-import { openForcePlateLiveArena } from "../forceplate-live.js?v=46";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=46";
-import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=46";
+} from "../storage.js?v=51";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
+import { attachDragSort } from "../dnd-sortable.js?v=51";
+import { openForcePlateLiveArena } from "../forceplate-live.js?v=51";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=51";
+import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=51";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -38,7 +40,7 @@ import {
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
   findTeamMergeSuggestions
-} from "../ezejump-importer.js?v=46";
+} from "../ezejump-importer.js?v=51";
 
 let filterTeamCat = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let filterDiscId = "";
@@ -48,6 +50,8 @@ let filterRoundYear = "";
 let filterSearchText = "";
 let testsSortBy = "date"; // 'date' | 'name'
 let testsSortDir = "desc"; // 'desc' | 'asc'
+const OVERVIEW_ROUNDS_STEP = 40;
+let overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
 
 // Active opened test round (null = Overview of all tests; when set, opens that test round & participant list!)
 let openedTestTeamId = "";
@@ -526,7 +530,7 @@ export function renderTestsHubView({
               <span style="opacity:0.4;">·</span>
               <span style="color:#0f5c8a;">${esc(activeRound?.roundLabel || "")}</span>
             </span>
-            <span class="badge" style="background:${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#dcfce7" : "#e0f2fe"};color:${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#166534" : "#075985"};border:1px solid ${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#86efac" : "#bae6fd"};font-weight:800;">
+            <span id="thTopRoundTestedBadge" class="badge" style="background:${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#dcfce7" : "#e0f2fe"};color:${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#166534" : "#075985"};border:1px solid ${activeRound.testedCount >= teamMembers.length && teamMembers.length > 0 ? "#86efac" : "#bae6fd"};font-weight:800;">
               👥 ${activeRound.testedCount} / ${teamMembers.length} har taget testen
             </span>
 
@@ -1006,7 +1010,7 @@ export function renderTestsHubView({
     <!-- Stage 1: Filterable Tests Overview List (Click a test to open its participant list & stations!) -->
     ${!isTestOpened && !showCreateRoundForm ? `
       <div style="display:flex;flex-direction:column;gap:8px;" class="mt-8 mb-12">
-        ${filteredOverviewRounds.length ? filteredOverviewRounds.map((r) => {
+        ${filteredOverviewRounds.length ? filteredOverviewRounds.slice(0, overviewRoundsLimit).map((r) => {
           const tm = r.team;
           const disc = getDisciplineById(tm?.disciplineId, state.labSettings);
           const sx = formatTeamSexPill(getEffectiveTeamSex(tm));
@@ -1063,6 +1067,19 @@ export function renderTestsHubView({
             </div>
           </div>
         `}
+        ${filteredOverviewRounds.length > overviewRoundsLimit ? `
+          <div class="flex-between" style="padding:10px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;gap:10px;flex-wrap:wrap;">
+            <span class="help-text">
+              Viser de <strong>${overviewRoundsLimit}</strong> første af <strong>${filteredOverviewRounds.length}</strong> testrunder (brug søgefeltet eller filtrene øverst for at hoppe direkte).
+            </span>
+            <div class="btn-group">
+              <button type="button" id="thShowMoreRoundsBtn" class="btn btn-secondary btn-sm">
+                Vis ${Math.min(OVERVIEW_ROUNDS_STEP, filteredOverviewRounds.length - overviewRoundsLimit)} mere (${filteredOverviewRounds.length - overviewRoundsLimit} tilbage)
+              </button>
+              <button type="button" id="thShowAllRoundsBtn" class="btn btn-ghost btn-sm">Vis alle (${filteredOverviewRounds.length})</button>
+            </div>
+          </div>
+        ` : ""}
       </div>
     ` : ""}
 
@@ -1318,7 +1335,7 @@ export function renderTestsHubView({
                   const hasSpdId = Boolean(ath.profile?.externalIds?.speedlight?.length);
 
                   return `
-                    <tr class="${isDone ? "is-completed-row" : ""}">
+                    <tr class="${isDone ? "is-completed-row" : ""}" data-floorrow-ath="${esc(ath.id)}">
                       <td>
                         <button type="button" class="user-name-link jump-ath-data-btn" data-athid="${esc(ath.id)}" data-tid="${esc(matchT?.id || "")}">
                           ${esc(ath.profile?.name)}
@@ -1347,10 +1364,10 @@ export function renderTestsHubView({
                               <input type="number" step="any" class="floor-num-inp floor-trial-inp" data-fath="${esc(ath.id)}" data-fmet="${esc(fk)}__t${i}" data-rawkey="${esc(fk)}" data-tidx="${i}" value="${esc(arr[i] ?? "")}" placeholder="#${i + 1}" />
                             </td>
                           `).join("")}
-                          <td class="mono" style="font-weight:900;color:#15803d;">${typeof bestV === "number" ? bestV.toFixed(editFields[0].dec ?? 1).replace(".", ",") : "–"}</td>
+                          <td class="mono" data-floorbest-ath="${esc(ath.id)}" style="font-weight:900;color:#15803d;">${typeof bestV === "number" ? bestV.toFixed(editFields[0].dec ?? 1).replace(".", ",") : "–"}</td>
                           ${derivedFields.map((df) => {
                             const dv = matchT?.metrics?.[df.key];
-                            return `<td class="mono" style="font-weight:700;color:#0f5c8a;">${typeof dv === "number" ? dv.toFixed(df.dec ?? 1).replace(".", ",") : "–"}</td>`;
+                            return `<td class="mono" data-floorderived-ath="${esc(ath.id)}" data-dkey="${esc(df.key)}" style="font-weight:700;color:#0f5c8a;">${typeof dv === "number" ? dv.toFixed(df.dec ?? 1).replace(".", ",") : "–"}</td>`;
                           }).join("")}
                         `;
                       })() : `
@@ -1361,7 +1378,7 @@ export function renderTestsHubView({
                         `).join("")}
                         ${derivedFields.map((df) => {
                           const dv = matchT?.metrics?.[df.key];
-                          return `<td class="mono" style="font-weight:700;color:#0f5c8a;">${typeof dv === "number" ? dv.toFixed(df.dec ?? 1).replace(".", ",") : "–"}</td>`;
+                          return `<td class="mono" data-floorderived-ath="${esc(ath.id)}" data-dkey="${esc(df.key)}" style="font-weight:700;color:#0f5c8a;">${typeof dv === "number" ? dv.toFixed(df.dec ?? 1).replace(".", ",") : "–"}</td>`;
                         }).join("")}
                       `}
 
@@ -1420,6 +1437,7 @@ export function renderTestsHubView({
   if (tCatFilterEl) {
     tCatFilterEl.onchange = (e) => {
       filterTeamCat = e.target.value;
+      overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
       rerenderSelf();
     };
@@ -1429,6 +1447,7 @@ export function renderTestsHubView({
   if (discFilterEl) {
     discFilterEl.onchange = (e) => {
       filterDiscId = e.target.value;
+      overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
       rerenderSelf();
     };
@@ -1438,6 +1457,7 @@ export function renderTestsHubView({
   if (sexFilterEl) {
     sexFilterEl.onchange = (e) => {
       filterTeamSex = e.target.value;
+      overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
       rerenderSelf();
     };
@@ -1448,6 +1468,7 @@ export function renderTestsHubView({
     teamSelEl.onchange = (e) => {
       filterTeamId = e.target.value;
       if (filterTeamId) createRoundTeamId = filterTeamId;
+      overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
       rerenderSelf();
     };
@@ -1457,7 +1478,23 @@ export function renderTestsHubView({
   if (yrFilterEl) {
     yrFilterEl.onchange = (e) => {
       filterRoundYear = e.target.value;
+      overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
+      rerenderSelf();
+    };
+  }
+
+  const moreRndsBtn = container.querySelector("#thShowMoreRoundsBtn");
+  if (moreRndsBtn) {
+    moreRndsBtn.onclick = () => {
+      overviewRoundsLimit += OVERVIEW_ROUNDS_STEP;
+      rerenderSelf();
+    };
+  }
+  const allRndsBtn = container.querySelector("#thShowAllRoundsBtn");
+  if (allRndsBtn) {
+    allRndsBtn.onclick = () => {
+      overviewRoundsLimit = filteredOverviewRounds.length + OVERVIEW_ROUNDS_STEP;
       rerenderSelf();
     };
   }
@@ -1484,6 +1521,7 @@ export function renderTestsHubView({
   if (searchInpEl) {
     searchInpEl.oninput = (e) => {
       filterSearchText = e.target.value;
+      if (!isTestOpened) overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       rerenderSelf();
     };
   }
@@ -1599,7 +1637,7 @@ export function renderTestsHubView({
       const delInfo = roundsByTeamId.get(target.teamId);
       const delMembers = delInfo?.members || [];
       const delObj = delInfo?.rounds?.find((r) => r.key === target.roundKey);
-      const removedPlanned = removePlannedRoundFromTeam(delTeam, target.roundKey);
+      const removedPlanned = removePlannedRoundFromTeam(delTeam, target.roundKey, state);
       if (removedPlanned && delTeam) {
         state.trash.rounds = Array.isArray(state.trash.rounds) ? state.trash.rounds : [];
         state.trash.rounds.unshift({
@@ -1697,7 +1735,15 @@ export function renderTestsHubView({
         } else {
           const file = files[0];
           let matrix = [];
-          if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
+          if (/\.(xlsx|xls)$/i.test(file.name)) {
+            if (!window.XLSX) {
+              const off = typeof navigator !== "undefined" && navigator.onLine === false;
+              throw new Error(
+                off
+                  ? "Du er offline, og Excel-modulet (.xlsx) er ikke cachet i denne browser endnu. Gem arket som .CSV i Excel (.csv og .acp virker 100% offline), eller åbn appen kort med internet én gang."
+                  : "Excel-modulet (SheetJS) kunne ikke hentes (tjek evt. firewall/adblocker) — gem filen som .CSV i stedet."
+              );
+            }
             const buf = await file.arrayBuffer();
             const wb = window.XLSX.read(buf, { type: "array" });
             const ws = wb.Sheets[wb.SheetNames[0]];
@@ -2081,7 +2127,7 @@ export function renderTestsHubView({
       const confirmDelR = container.querySelector("#erConfirmDelRoundBtn");
       if (confirmDelR) {
         confirmDelR.onclick = () => {
-          const removedPlanned = removePlannedRoundFromTeam(activeTeam, activeRound.key);
+          const removedPlanned = removePlannedRoundFromTeam(activeTeam, activeRound.key, state);
           if (removedPlanned && activeTeam) {
             state.trash.rounds = Array.isArray(state.trash.rounds) ? state.trash.rounds : [];
             state.trash.rounds.unshift({
@@ -2509,6 +2555,77 @@ export function renderTestsHubView({
       };
     });
 
+    // Lynhurtig in-place DOM-opdatering ved Tab-indtastning på store hold (0 fulde DOM-rebuilds = intet fokus-hak!)
+    const updateFloorRowAndCountsInPlace = (ath, t) => {
+      const trEl = Array.from(container.querySelectorAll("tr[data-floorrow-ath]")).find((el) => el.dataset.floorrowAth === ath.id);
+      if (trEl) {
+        const rowDone = activeStationId === "__bio"
+          ? Boolean(t?.weightKg)
+          : editFields.some((f) => t?.metrics?.[f.key] !== undefined && t?.metrics?.[f.key] !== "" && t?.metrics?.[f.key] !== null);
+        trEl.classList.toggle("is-completed-row", rowDone);
+
+        if (useMultiTrialFloorCols && editFields[0]) {
+          const bestTd = trEl.querySelector("[data-floorbest-ath]");
+          if (bestTd) {
+            const bv = t?.metrics?.[editFields[0].key];
+            bestTd.textContent = typeof bv === "number" ? bv.toFixed(editFields[0].dec ?? 1).replace(".", ",") : "–";
+          }
+        } else if (activeStationId !== "__bio") {
+          // Synkronisér koblede redigerbare felter på samme række (f.eks. IMTP kg <-> N og Yo-Yo trin/shuttle <-> meter)
+          trEl.querySelectorAll(".floor-metric-inp").forEach((otherInp) => {
+            if (otherInp === document.activeElement) return;
+            const k = otherInp.dataset.fmet;
+            const curV = t?.metrics?.[k];
+            otherInp.value = curV !== undefined && curV !== null ? String(curV) : "";
+          });
+        }
+
+        trEl.querySelectorAll("[data-floorderived-ath]").forEach((tdEl) => {
+          const dk = tdEl.dataset.dkey;
+          const df = derivedFields.find((x) => x.key === dk);
+          const dv = t?.metrics?.[dk];
+          tdEl.textContent = typeof dv === "number" ? dv.toFixed(df?.dec ?? 1).replace(".", ",") : "–";
+        });
+
+        trEl.querySelectorAll(".jump-ath-data-btn, .jump-ath-sheet-btn").forEach((b) => {
+          if (t?.id) b.dataset.tid = t.id;
+        });
+      }
+
+      // Opdatér station-tællere og top-badge uden at røre input-felterne
+      let bioDone = 0;
+      let anyTested = 0;
+      for (const mAth of teamMembers) {
+        const mt = (mAth.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
+        if (mt?.weightKg) bioDone++;
+        if (hasAnyRecordedTestData(mt)) anyTested++;
+      }
+      const bioTabBtn = container.querySelector('[data-pickstation="__bio"]');
+      if (bioTabBtn) bioTabBtn.textContent = `⚖️ 1. Vægt & Højde (${bioDone}/${teamMembers.length})`;
+
+      roundModIds.forEach((mid, idx) => {
+        const m = getModuleById(mid, state.labSettings);
+        const stBtn = Array.from(container.querySelectorAll("[data-pickstation]")).find((b) => b.dataset.pickstation === mid);
+        if (!m || !stBtn) return;
+        const fKeys = (m.fields || []).filter((f) => f.editable && !f.derived).map((f) => f.key);
+        const doneCnt = teamMembers.filter((a) => {
+          const mt = (a.tests || []).find((x) => (x.roundLabel || x.name || "").trim().toLowerCase() === activeRound.key);
+          return mt && fKeys.some((k) => mt.metrics?.[k] !== undefined && mt.metrics?.[k] !== "" && mt.metrics?.[k] !== null);
+        }).length;
+        const ico = m.surfaceBadge ? m.surfaceBadge.split(" ")[0] + " " : "";
+        stBtn.textContent = `${idx + 2}. ${ico}${m.shortName || m.name} (${doneCnt}/${teamMembers.length})`;
+      });
+
+      const topBadge = container.querySelector("#thTopRoundTestedBadge");
+      if (topBadge) {
+        const allDone = anyTested >= teamMembers.length && teamMembers.length > 0;
+        topBadge.textContent = `👥 ${anyTested} / ${teamMembers.length} har taget testen`;
+        topBadge.style.background = allDone ? "#dcfce7" : "#e0f2fe";
+        topBadge.style.color = allDone ? "#166534" : "#075985";
+        topBadge.style.borderColor = allDone ? "#86efac" : "#bae6fd";
+      }
+    };
+
     container.querySelectorAll(".floor-trial-inp").forEach((inp) => {
       inp.onchange = () => {
         const ath = teamMembers.find((a) => a.id === inp.dataset.fath);
@@ -2521,11 +2638,13 @@ export function renderTestsHubView({
         const raw = inp.value.trim();
         t.scalarTrials[fk][tidx] = raw === "" ? "" : Number(raw.replace(",", "."));
         const anyValid = t.scalarTrials[fk].some((v) => v !== "" && Number.isFinite(Number(v)) && Number(v) > 0);
-        if (!anyValid) delete t.metrics[fk];
+        if (!anyValid) { delete t.metrics[fk]; recordClearedMetricStamp(t, fk); }
+        else clearFieldTombstoneOnSet(t, fk);
         t.updatedAt = Date.now();
         ath.updatedAt = Date.now();
         recomputeTestSessionMetrics(t, state.labSettings);
-        onMutate({ athlete: ath, rerender: true });
+        updateFloorRowAndCountsInPlace(ath, t);
+        onMutate({ athlete: ath, rerender: false });
       };
     });
 
@@ -2537,16 +2656,25 @@ export function renderTestsHubView({
         const fmet = inp.dataset.fmet;
         const raw = inp.value.trim();
         const num = raw === "" ? null : Number(raw.replace(",", "."));
-        if (fmet === "__weight") t.weightKg = num ?? "";
-        else if (fmet === "__height") t.heightCm = num ?? "";
-        else {
+        if (fmet === "__weight") {
+          t.weightKg = num ?? "";
+          if (t.weightKg === "") recordClearedMetricStamp(t, "weightKg");
+          else clearFieldTombstoneOnSet(t, "weightKg");
+        } else if (fmet === "__height") {
+          t.heightCm = num ?? "";
+          if (t.heightCm === "") recordClearedMetricStamp(t, "heightCm");
+          else clearFieldTombstoneOnSet(t, "heightCm");
+        } else {
           if (num === null || !Number.isFinite(num)) {
             delete t.metrics[fmet];
+            recordClearedMetricStamp(t, fmet);
             if (fmet === "imtp_max_force_n" || fmet === "imtp_max_force_kg") {
               delete t.metrics.imtp_max_force_n;
               delete t.metrics.imtp_max_force_kg;
+              recordClearedMetricStamp(t, ["imtp_max_force_n", "imtp_max_force_kg", "imtp_rel_strength"]);
             }
           } else {
+            clearFieldTombstoneOnSet(t, fmet);
             t.metrics[fmet] = num;
             if (fmet === "imtp_max_force_kg") t.metrics.imtp_max_force_n = Math.round(num * 9.81);
             if (fmet === "imtp_max_force_n") t.metrics.imtp_max_force_kg = +(num / 9.81).toFixed(1);
@@ -2565,7 +2693,8 @@ export function renderTestsHubView({
         t.updatedAt = Date.now();
         ath.updatedAt = Date.now();
         recomputeTestSessionMetrics(t, state.labSettings);
-        onMutate({ athlete: ath, rerender: true });
+        updateFloorRowAndCountsInPlace(ath, t);
+        onMutate({ athlete: ath, rerender: false });
       };
     });
 

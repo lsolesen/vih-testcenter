@@ -1,7 +1,7 @@
 // js/ipad-helper.js — Multi-Station Testrunde iPad QR v4: Én QR til hele testrunden -> Vælg frit station på hver iPad (1. Vægt/Højde/Samtykke én gang for runden, 2. Springmåtte, 3. Sprint, 4. Yo-Yo osv.) uden konflikt!
-import { generateQrSvg } from "./qr-svg.js?v=46";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=46";
-import { renderResultBoardOnIpad } from "./forceplate-live.js?v=46";
+import { generateQrSvg } from "./qr-svg.js?v=51";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=51";
+import { renderResultBoardOnIpad } from "./forceplate-live.js?v=51";
 import {
   getModuleById,
   isDefaultFloorIpadModule,
@@ -10,7 +10,7 @@ import {
   COMMON_JUMP_REACH_PRESETS,
   yoyoLevelShuttleToMeters,
   yoyoMetersToLevelShuttle
-} from "./storage.js?v=46";
+} from "./storage.js?v=51";
 
 export const LIVE_COLLECTION = "force_live_captures";
 const IPAD_BACKUPS_KEY = "force_ipad_local_backups_v1";
@@ -204,7 +204,19 @@ export async function openHostIpadQrModal({
   test = null,
   onRemoteDataApplied
 }) {
-  const { sdk, db, config } = await getFirestoreForLiveCapture();
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    alert("📴 Du er offline lige nu (ingen internetforbindelse).\n\nLive Gulv-iPad via QR kræver netværksforbindelse mellem PC og iPad.\n\nDu kan fortsat indtaste alle målinger og uploade .acp-filer direkte på PC'en — alt gemmes sikkert lokalt.");
+    return;
+  }
+  const { sdk, db, config, isOffline, errorMessage } = await getFirestoreForLiveCapture();
+  if (isOffline) {
+    alert("📴 Du er offline lige nu — Live Gulv-iPad kræver internetforbindelse.");
+    return;
+  }
+  if (errorMessage && (!sdk || !db)) {
+    alert(`Kunne ikke åbne Live iPad-forbindelse:\n${errorMessage}`);
+    return;
+  }
   if (!sdk || !db || !config?.apiKey || !config?.projectId) {
     alert("Slå først Firebase Cloud-synkronisering til under ⚙️ Indstillinger → ☁️ Cloud-synkronisering, så PC og iPad kan kommunikere live.");
     return;
@@ -320,7 +332,20 @@ export async function openHostIpadQrModal({
   };
 
   const docRef = sdk.doc(db, LIVE_COLLECTION, sessionId);
-  await sdk.setDoc(docRef, JSON.parse(JSON.stringify(docPayload)), { merge: true });
+  try {
+    await Promise.race([
+      sdk.setDoc(docRef, JSON.parse(JSON.stringify(docPayload)), { merge: true }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("Firestore svarede ikke inden for 6 sekunder (tjek internetforbindelse eller firewall).")), 6000))
+    ]);
+  } catch (err) {
+    const offNow = typeof navigator !== "undefined" && navigator.onLine === false;
+    alert(
+      offNow
+        ? "📴 Forbindelsen røg (du er offline). Live iPad-session kræver internetforbindelse."
+        : `Kunne ikke oprette Live iPad-session i Firestore:\n${err?.message || err}`
+    );
+    return;
+  }
 
   if (hostListeners.has(sessionId)) {
     try { hostListeners.get(sessionId)(); } catch {}
@@ -592,14 +617,32 @@ export async function initIpadHelperMode() {
   requestWake();
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") requestWake(); });
 
-  const { sdk, db } = await getFirestoreForLiveCapture({
+  const { sdk, db, isOffline, errorMessage } = await getFirestoreForLiveCapture({
     apiKey: params.apiKey,
     projectId: params.projectId,
     appId: params.appId || undefined
   });
 
   if (!sdk || !db) {
-    root.innerHTML = `<div class="card"><div class="card-body">Kunne ikke oprette forbindelse til Firebase. Scan QR-koden igen.</div></div>`;
+    let hasLocalBackup = false;
+    try {
+      const allB = JSON.parse(localStorage.getItem(IPAD_BACKUPS_KEY) || "{}");
+      hasLocalBackup = Boolean(allB?.[params.sessionId]?.data);
+    } catch {}
+    root.innerHTML = `
+      <div class="card" style="max-width:560px;margin:24px auto;">
+        <div class="card-body" style="padding:20px;">
+          <h2 style="margin:0 0 8px;">${isOffline ? "📴 iPad'en er offline" : "⚠️ Kunne ikke forbinde til Live-sessionen"}</h2>
+          <p class="help-text" style="font-size:13.5px;line-height:1.5;margin-bottom:14px;">
+            ${isOffline
+              ? "Live iPad-indtastning kræver internetforbindelse til test-PC'en. Tjek Wi-Fi eller internetdeling på iPad'en og tryk <strong>Prøv igen</strong>."
+              : (errorMessage || "Kunne ikke oprette forbindelse til Firestore-databasen. Tjek netværk eller scan QR-koden igen.")}
+          </p>
+          ${hasLocalBackup ? `<div class="lac-baseline-notice info mb-12">✓ Dine seneste indtastninger fra denne session ligger gemt lokalt på iPad'en.</div>` : ""}
+          <button type="button" class="btn btn-primary btn-sm" onclick="window.location.reload()">🔄 Prøv igen</button>
+        </div>
+      </div>
+    `;
     return true;
   }
 

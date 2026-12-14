@@ -1,5 +1,5 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=46";
+import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=51";
 
 export const STORAGE_KEY = "force_lab_state_v1";
 export const APP_ID = "vih-kraft-test-lab";
@@ -1395,8 +1395,24 @@ export function ensureLabSettings(state) {
     };
   }
   if (!state.trash) state.trash = { athletes: [], tests: [], rounds: [] };
+  if (!Array.isArray(state.trash.athletes)) state.trash.athletes = [];
+  if (!Array.isArray(state.trash.tests)) state.trash.tests = [];
   if (!Array.isArray(state.trash.rounds)) state.trash.rounds = [];
-  if (!state.deletedIds) state.deletedIds = { athletes: [], tests: [] };
+  if (!state.deletedIds) state.deletedIds = { athletes: [], tests: [], trials: [], teams: [], disciplines: [], plannedRounds: [] };
+  if (!Array.isArray(state.deletedIds.athletes)) state.deletedIds.athletes = [];
+  if (!Array.isArray(state.deletedIds.tests)) state.deletedIds.tests = [];
+  if (!Array.isArray(state.deletedIds.trials)) state.deletedIds.trials = [];
+  if (!Array.isArray(state.deletedIds.teams)) state.deletedIds.teams = [];
+  if (!Array.isArray(state.deletedIds.disciplines)) state.deletedIds.disciplines = [];
+  if (!Array.isArray(state.deletedIds.plannedRounds)) state.deletedIds.plannedRounds = [];
+
+  // Automatisk 90-dages oprydning i Papirkurven, så gamle slettede kurver ikke vokser uendeligt over flere skoleår
+  const TRASH_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+  const trashCutoff = Date.now() - TRASH_MAX_AGE_MS;
+  const keepRecentTrash = (item) => !item?.deletedAt || Number(item.deletedAt) >= trashCutoff;
+  state.trash.athletes = state.trash.athletes.filter(keepRecentTrash);
+  state.trash.tests = state.trash.tests.filter(keepRecentTrash);
+  state.trash.rounds = state.trash.rounds.filter(keepRecentTrash);
 
   // One-time cleanup of old "(Springmåtte-pakke)" / "(Kraftplatform-pakke)" suffixes — NEVER override user discipline names again!
   if (!state.labSettings._discNamesUnlockedV15) {
@@ -1613,26 +1629,99 @@ export function ensureLabSettings(state) {
   return state;
 }
 
+// ==================== PER-ATHLETE INDEXEDDB ENGINE (v2: O(1) INKR. SKRIVNING + AUTOMATISK v1-MIGRERING) ====================
 const IDB_DB_NAME = "force_spring_test_lab_idb";
-const IDB_STORE_NAME = "app_state_store";
-const IDB_STATE_KEY = "primary_state";
+const IDB_DB_VERSION = 2;
+const IDB_LEGACY_STORE = "app_state_store";
+const IDB_LEGACY_KEY = "primary_state";
+const IDB_ATHLETES_STORE = "athletes_store"; // keyPath: "id" -> 1 record pr. udøver
+const IDB_META_STORE = "meta_store";         // key: "workspace_meta" -> labSettings, trash, deletedIds, activeAthleteId, athleteOrder
+
+const IDB_META_KEY = "workspace_meta";
+const TAB_SYNC_CHANNEL_NAME = "vih_kraft_test_lab_tab_sync_v1";
+export const CURRENT_TAB_INSTANCE_ID = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+let _tabBroadcastChannel = null;
+const _sameOriginSyncListeners = [];
 let _idbDbPromise = null;
-let _idbReadyCache = null;
+let _knownSavedAthleteIds = new Set(); // holder styr på hvilke udøver-ID'er der aktuelt ligger i athletes_store
+
+function getTabBroadcastChannel() {
+  if (_tabBroadcastChannel) return _tabBroadcastChannel;
+  if (typeof window === "undefined" || typeof window.BroadcastChannel !== "function") return null;
+  try {
+    _tabBroadcastChannel = new window.BroadcastChannel(TAB_SYNC_CHANNEL_NAME);
+    _tabBroadcastChannel.onmessage = (ev) => {
+      const msg = ev?.data;
+      if (!msg || msg.senderTabId === CURRENT_TAB_INSTANCE_ID) return;
+      for (const fn of _sameOriginSyncListeners) {
+        try { fn(msg); } catch {}
+      }
+    };
+  } catch {
+    _tabBroadcastChannel = null;
+  }
+  return _tabBroadcastChannel;
+}
+
+export function onSameOriginTabSync(listenerFn) {
+  _sameOriginSyncListeners.push(listenerFn);
+  getTabBroadcastChannel();
+}
+
+function broadcastTabMutation(writeOpts = {}, stateObj = null) {
+  const ch = getTabBroadcastChannel();
+  if (!ch) return;
+  try {
+    const dirtyIds = Array.isArray(writeOpts.dirtyAthletes)
+      ? writeOpts.dirtyAthletes.map((a) => String(a?.id || "")).filter(Boolean)
+      : null;
+    const deletedIds = Array.isArray(writeOpts.deletedAthleteIds)
+      ? writeOpts.deletedAthleteIds.map(String).filter(Boolean)
+      : [];
+    ch.postMessage({
+      senderTabId: CURRENT_TAB_INSTANCE_ID,
+      at: Date.now(),
+      fullRewrite: Boolean(writeOpts.fullRewrite || dirtyIds === null),
+      metaOnly: Boolean(writeOpts.metaOnly),
+      dirtyAthleteIds: dirtyIds || [],
+      deletedAthleteIds: deletedIds,
+      activeAthleteId: stateObj?.activeAthleteId || null,
+      activeTestId: stateObj?.activeTestId || null
+    });
+  } catch {}
+}
 
 function openIdbDatabase() {
   if (typeof window === "undefined" || !("indexedDB" in window)) return Promise.resolve(null);
   if (_idbDbPromise) return _idbDbPromise;
   _idbDbPromise = new Promise((resolve) => {
     try {
-      const req = window.indexedDB.open(IDB_DB_NAME, 1);
-      req.onupgradeneeded = (ev) => {
+      const req = window.indexedDB.open(IDB_DB_NAME, IDB_DB_VERSION);
+      req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
-          db.createObjectStore(IDB_STORE_NAME);
+        if (!db.objectStoreNames.contains(IDB_LEGACY_STORE)) {
+          db.createObjectStore(IDB_LEGACY_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_ATHLETES_STORE)) {
+          db.createObjectStore(IDB_ATHLETES_STORE, { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains(IDB_META_STORE)) {
+          db.createObjectStore(IDB_META_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          _idbDbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
+        _idbDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
         _idbDbPromise = null;
         resolve(null);
       };
@@ -1644,36 +1733,210 @@ function openIdbDatabase() {
   return _idbDbPromise;
 }
 
+function buildMetaRecordFromState(stateObj) {
+  const athletes = Array.isArray(stateObj?.athletes) ? stateObj.athletes : [];
+  return {
+    appId: APP_ID,
+    schemaVersion: SCHEMA_VERSION,
+    storageFormat: "per_athlete_v2",
+    savedAt: Date.now(),
+    activeAthleteId: stateObj.activeAthleteId || null,
+    activeTestId: stateObj.activeTestId || null,
+    labSettings: stateObj.labSettings || DEFAULT_LAB_SETTINGS,
+    trash: stateObj.trash || { athletes: [], tests: [], rounds: [] },
+    deletedIds: stateObj.deletedIds || { athletes: [], tests: [] },
+    athleteOrder: athletes.map((a) => a?.id).filter(Boolean)
+  };
+}
+
+// Læser fra per-udøver stores (athletes_store + meta_store). Hvis v2 endnu er tom, læses og migreres v1 automatisk!
 export async function readStateFromIndexedDb() {
   const db = await openIdbDatabase();
   if (!db) return null;
-  return new Promise((resolve) => {
+
+  const v2Result = await new Promise((resolve) => {
     try {
-      const tx = db.transaction(IDB_STORE_NAME, "readonly");
-      const store = tx.objectStore(IDB_STORE_NAME);
-      const req = store.get(IDB_STATE_KEY);
+      const tx = db.transaction([IDB_META_STORE, IDB_ATHLETES_STORE], "readonly");
+      const metaReq = tx.objectStore(IDB_META_STORE).get(IDB_META_KEY);
+      const athReq = tx.objectStore(IDB_ATHLETES_STORE).getAll();
+      let metaVal = null;
+      let athList = null;
+      metaReq.onsuccess = () => { metaVal = metaReq.result || null; };
+      athReq.onsuccess = () => { athList = Array.isArray(athReq.result) ? athReq.result : []; };
+      tx.oncomplete = () => {
+        if (metaVal && typeof metaVal === "object") {
+          resolve({ meta: metaVal, athletes: athList || [] });
+        } else if (Array.isArray(athList) && athList.length > 0) {
+          resolve({ meta: null, athletes: athList });
+        } else {
+          resolve(null);
+        }
+      };
+      tx.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+  if (v2Result) {
+    const { meta, athletes } = v2Result;
+    const byId = new Map();
+    for (const a of athletes) {
+      if (a?.id) byId.set(String(a.id), a);
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (const id of meta?.athleteOrder || []) {
+      const sId = String(id);
+      if (byId.has(sId) && !seen.has(sId)) {
+        ordered.push(byId.get(sId));
+        seen.add(sId);
+      }
+    }
+    for (const [sId, a] of byId.entries()) {
+      if (!seen.has(sId)) ordered.push(a);
+    }
+    _knownSavedAthleteIds = new Set(ordered.map((a) => String(a.id)));
+
+    return {
+      appId: meta?.appId || APP_ID,
+      schemaVersion: meta?.schemaVersion || SCHEMA_VERSION,
+      activeAthleteId: meta?.activeAthleteId || ordered[0]?.id || null,
+      activeTestId: meta?.activeTestId || ordered[0]?.tests?.[0]?.id || null,
+      labSettings: meta?.labSettings || JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS)),
+      trash: meta?.trash || { athletes: [], tests: [], rounds: [] },
+      deletedIds: meta?.deletedIds || { athletes: [], tests: [] },
+      athletes: ordered
+    };
+  }
+
+  // Fallback til v1 monolitisk blob ("primary_state") og migrér straks til per-udøver format + slet den gamle 35 MB dublet-blob!
+  if (!db.objectStoreNames.contains(IDB_LEGACY_STORE)) return null;
+  const legacyBlob = await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_LEGACY_STORE, "readonly");
+      const req = tx.objectStore(IDB_LEGACY_STORE).get(IDB_LEGACY_KEY);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
+
+  if (legacyBlob && typeof legacyBlob === "object") {
+    delete legacyBlob._storedInIndexedDb;
+    delete legacyBlob._isUnsavedSeedFallback;
+    const migratedOk = await writeStateToIndexedDb(legacyBlob, { fullRewrite: true, cleanupLegacyBlob: true });
+    if (migratedOk) {
+      console.info(`✓ IndexedDB migreret fra monolitisk v1 til per-udøver v2 (${(legacyBlob.athletes || []).length} udøvere).`);
+    }
+    return legacyBlob;
+  }
+  return null;
 }
 
-export async function writeStateToIndexedDb(stateObj) {
+// O(K) målrettet læsning til multi-fane synkronisering på samme PC (læser kun de 1-2 ændrede udøvere + meta på < 1 ms!)
+export async function readTargetedSyncFromIndexedDb({ athleteIds = [], includeMeta = true } = {}) {
+  const db = await openIdbDatabase();
+  if (!db) return null;
+  const cleanIds = Array.from(new Set((athleteIds || []).map(String).filter(Boolean)));
+  return new Promise((resolve) => {
+    try {
+      const stores = includeMeta ? [IDB_META_STORE, IDB_ATHLETES_STORE] : [IDB_ATHLETES_STORE];
+      const tx = db.transaction(stores, "readonly");
+      let metaVal = null;
+      const fetchedAthletes = [];
+
+      if (includeMeta) {
+        const mReq = tx.objectStore(IDB_META_STORE).get(IDB_META_KEY);
+        mReq.onsuccess = () => { metaVal = mReq.result || null; };
+      }
+      if (cleanIds.length > 0) {
+        const aStore = tx.objectStore(IDB_ATHLETES_STORE);
+        for (const idStr of cleanIds) {
+          const aReq = aStore.get(idStr);
+          aReq.onsuccess = () => {
+            if (aReq.result && aReq.result.id) fetchedAthletes.push(aReq.result);
+          };
+        }
+      }
+      tx.oncomplete = () => resolve({ meta: metaVal, athletes: fetchedAthletes });
+      tx.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// Skriver enten KUN de berørte udøvere + meta (O(1), typisk < 2 ms) eller fuld synkronisering ved import/nulstilling
+export async function writeStateToIndexedDb(
+  stateObj,
+  { dirtyAthletes = null, deletedAthleteIds = null, metaOnly = false, fullRewrite = false, cleanupLegacyBlob = false } = {}
+) {
   if (!stateObj) return false;
   const db = await openIdbDatabase();
   if (!db) return false;
+
+  const allAthletes = Array.isArray(stateObj.athletes) ? stateObj.athletes : [];
+  const currentIds = new Set(allAthletes.map((a) => (a?.id ? String(a.id) : "")).filter(Boolean));
+
+  const implicitRemovals = [];
+  if (!fullRewrite && _knownSavedAthleteIds.size > 0) {
+    for (const oldId of _knownSavedAthleteIds) {
+      if (!currentIds.has(oldId)) implicitRemovals.push(oldId);
+    }
+  }
+  const mustFullSync = fullRewrite || (_knownSavedAthleteIds.size === 0 && !metaOnly && !Array.isArray(dirtyAthletes));
+
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
-      const store = tx.objectStore(IDB_STORE_NAME);
-      const cleanCopy = { ...stateObj };
-      delete cleanCopy._storedInIndexedDb;
-      delete cleanCopy._isUnsavedSeedFallback;
-      store.put(cleanCopy, IDB_STATE_KEY);
+      const storeNames = [IDB_META_STORE, IDB_ATHLETES_STORE];
+      if (cleanupLegacyBlob && db.objectStoreNames.contains(IDB_LEGACY_STORE)) {
+        storeNames.push(IDB_LEGACY_STORE);
+      }
+      const tx = db.transaction(storeNames, "readwrite");
+      const metaStore = tx.objectStore(IDB_META_STORE);
+      const athStore = tx.objectStore(IDB_ATHLETES_STORE);
+
+      metaStore.put(buildMetaRecordFromState(stateObj), IDB_META_KEY);
+
+      if (mustFullSync) {
+        const keysReq = athStore.getAllKeys();
+        keysReq.onsuccess = () => {
+          const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
+          for (const k of existingKeys) {
+            if (!currentIds.has(String(k))) athStore.delete(k);
+          }
+          for (const ath of allAthletes) {
+            if (ath?.id) athStore.put(ath);
+          }
+        };
+      } else {
+        const idsToRemove = new Set([
+          ...(Array.isArray(deletedAthleteIds) ? deletedAthleteIds.map(String) : []),
+          ...implicitRemovals
+        ]);
+        for (const remId of idsToRemove) {
+          if (remId && !currentIds.has(remId)) {
+            athStore.delete(remId);
+          }
+        }
+        if (!metaOnly) {
+          const listToPut = Array.isArray(dirtyAthletes) ? dirtyAthletes : allAthletes;
+          for (const ath of listToPut) {
+            if (ath?.id && currentIds.has(String(ath.id))) {
+              athStore.put(ath);
+            }
+          }
+        }
+      }
+
+      if (cleanupLegacyBlob && storeNames.includes(IDB_LEGACY_STORE)) {
+        tx.objectStore(IDB_LEGACY_STORE).delete(IDB_LEGACY_KEY);
+      }
+
       tx.oncomplete = () => {
-        _idbReadyCache = cleanCopy;
+        _knownSavedAthleteIds = currentIds;
         resolve(true);
       };
       tx.onerror = (err) => {
@@ -1696,10 +1959,14 @@ export async function clearIndexedDbState() {
   if (!db) return false;
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(IDB_STORE_NAME, "readwrite");
-      tx.objectStore(IDB_STORE_NAME).delete(IDB_STATE_KEY);
+      const stores = [IDB_META_STORE, IDB_ATHLETES_STORE];
+      if (db.objectStoreNames.contains(IDB_LEGACY_STORE)) stores.push(IDB_LEGACY_STORE);
+      const tx = db.transaction(stores, "readwrite");
+      tx.objectStore(IDB_META_STORE).clear();
+      tx.objectStore(IDB_ATHLETES_STORE).clear();
+      if (stores.includes(IDB_LEGACY_STORE)) tx.objectStore(IDB_LEGACY_STORE).clear();
       tx.oncomplete = () => {
-        _idbReadyCache = null;
+        _knownSavedAthleteIds = new Set();
         resolve(true);
       };
       tx.onerror = () => resolve(false);
@@ -1729,6 +1996,7 @@ function buildCompactLocalStoragePointer(stateObj) {
       },
       deletedIds: stateObj.deletedIds || { athletes: [], tests: [] },
       _storedInIndexedDb: true,
+      _senderTabId: CURRENT_TAB_INSTANCE_ID,
       _savedAt: Date.now(),
       athletes: []
     };
@@ -1782,7 +2050,7 @@ export async function hydrateStateFromIndexedDb(currentState) {
     if (!savedIdb || typeof savedIdb !== "object") {
       if (currentState) {
         delete currentState._isUnsavedSeedFallback;
-        await writeStateToIndexedDb(currentState);
+        await writeStateToIndexedDb(currentState, { fullRewrite: true });
         buildCompactLocalStoragePointer(currentState);
       }
       return { state: currentState, hydratedFromIdb: false };
@@ -1795,7 +2063,7 @@ export async function hydrateStateFromIndexedDb(currentState) {
     const curCount = curIsLegacyRealData ? currentState.athletes.length : 0;
 
     if (curIsLegacyRealData && curCount > idbCount) {
-      await writeStateToIndexedDb(currentState);
+      await writeStateToIndexedDb(currentState, { fullRewrite: true });
       buildCompactLocalStoragePointer(currentState);
       return { state: currentState, hydratedFromIdb: false };
     }
@@ -1808,18 +2076,23 @@ export async function hydrateStateFromIndexedDb(currentState) {
 }
 
 let _pendingSaveState = null;
+let _pendingDirtyAthletesMap = new Map();
+let _pendingDeletedAthleteIds = new Set();
+let _pendingFullRewrite = false;
+let _pendingHasUnspecifiedMutation = false;
 let _saveStateTimer = null;
 let _saveFlushListenersBound = false;
 
-async function writeStateNow(target) {
+async function writeStateNow(target, writeOpts = {}) {
   if (!target) return false;
   if (!target?.labSettings) ensureLabSettings(target);
   delete target._storedInIndexedDb;
   delete target._isUnsavedSeedFallback;
 
-  const ok = await writeStateToIndexedDb(target);
+  const ok = await writeStateToIndexedDb(target, writeOpts);
   if (ok) {
     buildCompactLocalStoragePointer(target);
+    broadcastTabMutation(writeOpts, target);
     return true;
   }
 
@@ -1832,22 +2105,79 @@ async function writeStateNow(target) {
   }
 }
 
-export function flushSaveStateNow(explicitState = null) {
+function consumeQueuedIdbWriteOpts(forceFullRewrite = false) {
+  const fullRewrite = Boolean(forceFullRewrite || _pendingFullRewrite);
+  const dirtyAthletes = (!fullRewrite && !_pendingHasUnspecifiedMutation)
+    ? Array.from(_pendingDirtyAthletesMap.values())
+    : null;
+  const deletedAthleteIds = Array.from(_pendingDeletedAthleteIds);
+  const metaOnly = !fullRewrite && !_pendingHasUnspecifiedMutation && dirtyAthletes.length === 0;
+
+  _pendingDirtyAthletesMap.clear();
+  _pendingDeletedAthleteIds.clear();
+  _pendingFullRewrite = false;
+  _pendingHasUnspecifiedMutation = false;
+
+  return {
+    fullRewrite,
+    dirtyAthletes,
+    deletedAthleteIds,
+    metaOnly
+  };
+}
+
+export function flushSaveStateNow(explicitState = null, { fullRewrite = false } = {}) {
   const target = explicitState || _pendingSaveState;
   if (_saveStateTimer) {
     clearTimeout(_saveStateTimer);
     _saveStateTimer = null;
   }
   _pendingSaveState = null;
+  const isDirectFullStateCall = Boolean(explicitState) && _pendingDirtyAthletesMap.size === 0 && !_pendingHasUnspecifiedMutation;
+  const opts = consumeQueuedIdbWriteOpts(fullRewrite || isDirectFullStateCall);
   if (!target) return Promise.resolve(false);
-  return writeStateNow(target);
+  return writeStateNow(target, opts);
 }
 
-export function saveState(state, { immediate = false } = {}) {
+export function saveState(
+  state,
+  { immediate = false, athlete = null, athletes = null, deletedAthleteIds = null, metaOnly = false, fullRewrite = false } = {}
+) {
   if (!state) return Promise.resolve(false);
   if (!state?.labSettings) ensureLabSettings(state);
+
+  if (fullRewrite) {
+    _pendingFullRewrite = true;
+  } else {
+    const hasScopedHints = Boolean(
+      athlete ||
+      (Array.isArray(athletes) && athletes.length > 0) ||
+      (Array.isArray(deletedAthleteIds) && deletedAthleteIds.length > 0) ||
+      metaOnly
+    );
+    if (hasScopedHints) {
+      if (athlete?.id) _pendingDirtyAthletesMap.set(String(athlete.id), athlete);
+      if (Array.isArray(athletes)) {
+        for (const a of athletes) {
+          if (a?.id) _pendingDirtyAthletesMap.set(String(a.id), a);
+        }
+      }
+      if (Array.isArray(deletedAthleteIds)) {
+        for (const id of deletedAthleteIds) {
+          if (id) {
+            const sId = String(id);
+            _pendingDeletedAthleteIds.add(sId);
+            _pendingDirtyAthletesMap.delete(sId);
+          }
+        }
+      }
+    } else {
+      _pendingHasUnspecifiedMutation = true;
+    }
+  }
+
   if (immediate || typeof window === "undefined") {
-    return flushSaveStateNow(state);
+    return flushSaveStateNow(state, { fullRewrite });
   }
   _pendingSaveState = state;
   if (!_saveFlushListenersBound) {
@@ -1859,18 +2189,15 @@ export function saveState(state, { immediate = false } = {}) {
     });
   }
   if (_saveStateTimer) return Promise.resolve(true);
+  // Kort debounce (90 ms): kun ændrede udøvere (~10-50 KB) skrives til IndexedDB (< 2 ms)
   _saveStateTimer = setTimeout(() => {
     _saveStateTimer = null;
     const toWrite = _pendingSaveState;
     _pendingSaveState = null;
     if (!toWrite) return;
-    const writeFn = () => { void writeStateNow(toWrite); };
-    if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(writeFn, { timeout: 500 });
-    } else {
-      writeFn();
-    }
-  }, 180);
+    const opts = consumeQueuedIdbWriteOpts(false);
+    void writeStateNow(toWrite, opts);
+  }, 90);
   return Promise.resolve(true);
 }
 
@@ -1949,7 +2276,7 @@ export function teamCategoryToDefaultAthleteCategory(teamCat) {
 }
 
 
-export function upsertPlannedRoundOnTeam(team, roundSpec = {}, oldKeyLow = "") {
+export function upsertPlannedRoundOnTeam(team, roundSpec = {}, oldKeyLow = "", state = null) {
   if (!team) return null;
   if (!Array.isArray(team.plannedRounds)) team.plannedRounds = [];
   const lbl = String(roundSpec.roundLabel || roundSpec.name || "Test #1").trim() || "Test #1";
@@ -1997,15 +2324,76 @@ export function upsertPlannedRoundOnTeam(team, roundSpec = {}, oldKeyLow = "") {
   }
   team.plannedRounds = dedup;
   team.plannedRounds.sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+  team.updatedAt = Date.now();
+  if (state && Array.isArray(state.deletedIds?.plannedRounds)) {
+    const kLow = lbl.toLowerCase();
+    const k1 = makePlannedRoundTombstoneKey(team.id, kLow);
+    const k2 = makePlannedRoundTombstoneKey(team.tag || team.name, kLow);
+    state.deletedIds.plannedRounds = state.deletedIds.plannedRounds.filter((x) => x !== k1 && x !== k2);
+  }
   return entry;
 }
 
-export function removePlannedRoundFromTeam(team, roundKeyLow) {
+export function makePlannedRoundTombstoneKey(teamIdOrTag, roundLabelOrKey) {
+  const tPart = String(teamIdOrTag || "").trim().toLowerCase();
+  const rPart = String(roundLabelOrKey || "").trim().toLowerCase();
+  return tPart && rPart ? `${tPart}::${rPart}` : "";
+}
+
+export function recordTrialTombstone(state, testObj, trialId) {
+  if (!trialId) return;
+  const sId = String(trialId);
+  if (testObj && typeof testObj === "object") {
+    testObj._deletedTrialIds = Array.isArray(testObj._deletedTrialIds) ? testObj._deletedTrialIds : [];
+    if (!testObj._deletedTrialIds.includes(sId)) testObj._deletedTrialIds.push(sId);
+  }
+  if (state) {
+    state.deletedIds = state.deletedIds || {};
+    state.deletedIds.trials = Array.isArray(state.deletedIds.trials) ? state.deletedIds.trials : [];
+    if (!state.deletedIds.trials.includes(sId)) {
+      state.deletedIds.trials.push(sId);
+      if (state.deletedIds.trials.length > 2000) {
+        state.deletedIds.trials = state.deletedIds.trials.slice(-2000);
+      }
+    }
+  }
+}
+
+export function recordClearedMetricStamp(testObj, metricKeys = [], atMs = Date.now()) {
+  if (!testObj || typeof testObj !== "object") return;
+  testObj._clearedFields = (testObj._clearedFields && typeof testObj._clearedFields === "object")
+    ? { ...testObj._clearedFields }
+    : {};
+  const keys = Array.isArray(metricKeys) ? metricKeys : [metricKeys];
+  for (const k of keys) {
+    if (k) testObj._clearedFields[String(k)] = atMs;
+  }
+}
+
+export function clearFieldTombstoneOnSet(testObj, metricKeys = []) {
+  if (!testObj?._clearedFields) return;
+  const keys = Array.isArray(metricKeys) ? metricKeys : [metricKeys];
+  for (const k of keys) {
+    if (k && k in testObj._clearedFields) delete testObj._clearedFields[k];
+  }
+}
+
+export function removePlannedRoundFromTeam(team, roundKeyLow, state = null) {
   if (!team || !Array.isArray(team.plannedRounds)) return null;
   const k = String(roundKeyLow || "").trim().toLowerCase();
   const idx = team.plannedRounds.findIndex((pr) => String(pr.roundLabel || pr.name || "").trim().toLowerCase() === k);
   if (idx === -1) return null;
   const [removed] = team.plannedRounds.splice(idx, 1);
+  team.updatedAt = Date.now();
+  if (state) {
+    state.deletedIds = state.deletedIds || {};
+    state.deletedIds.plannedRounds = Array.isArray(state.deletedIds.plannedRounds) ? state.deletedIds.plannedRounds : [];
+    for (const tk of [makePlannedRoundTombstoneKey(team.id, k), makePlannedRoundTombstoneKey(team.tag || team.name, k)]) {
+      if (tk && !state.deletedIds.plannedRounds.includes(tk)) {
+        state.deletedIds.plannedRounds.push(tk);
+      }
+    }
+  }
   return removed;
 }
 
@@ -2283,10 +2671,28 @@ export function resolveAthleteEffectiveDisciplineId(ath, labSettingsOrTeams = nu
   return ath?.profile?.disciplineId || "";
 }
 
+const _qcMemoByAthlete = new WeakMap();
+
+function buildAthleteQcSignature(ath, labSettingsOrTeams) {
+  const tests = ath?.tests || [];
+  let tSig = "";
+  for (let i = 0; i < tests.length; i++) {
+    const t = tests[i];
+    tSig += `${t?.id || i}:${t?.updatedAt || 0}:${t?.weightKg ?? ""}:${t?.heightCm ?? ""}:${t?.invalidTest ? 1 : 0}:${t?.qcApproved ? 1 : 0};`;
+  }
+  const customModsLen = Array.isArray(labSettingsOrTeams?.customTestModules) ? labSettingsOrTeams.customTestModules.length : 0;
+  return `${ath?.updatedAt || 0}|${ath?.profile?.sex || ""}|${ath?.profile?.disciplineId || ""}|${ath?.profile?.groupTag || ""}|${customModsLen}|${tests.length}|${tSig}`;
+}
+
 // Returnerer liste af { ath, test, flags: [{ type, severity, text, modIds }], hasCritical } pr. test med afvigelser
 export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
   const results = [];
   if (!ath) return results;
+  const memoSig = buildAthleteQcSignature(ath, labSettingsOrTeams);
+  const cached = _qcMemoByAthlete.get(ath);
+  if (cached && cached.sig === memoSig) {
+    return cached.results;
+  }
   const labSettingsObj = Array.isArray(labSettingsOrTeams) ? null : labSettingsOrTeams;
   const allModsCatalog = getAllTestModules(labSettingsObj);
   const fieldMetaMap = new Map();
@@ -2632,6 +3038,7 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
       results.push({ ath, test: t, flags, hasCritical });
     }
   }
+  _qcMemoByAthlete.set(ath, { sig: memoSig, results });
   return results;
 }
 
@@ -2641,6 +3048,651 @@ export function getTestQcEntry(ath, testId, labSettingsOrTeams = null) {
   return all.find((x) => x.test.id === testId) || null;
 }
 
+
+
+// ==================== GRANULAR FIELD- & TEST-LEVEL CLOUD MERGE (ZERO DATA LOSS + TOMBSTONE-SAFE DELETES) ====================
+function hasDefinedMetricVal(v) {
+  return v !== null && v !== undefined && v !== "";
+}
+
+export function mergeTestSessionGranular(
+  localT,
+  remoteT,
+  labSettings = null,
+  { isLocalDirty = false, globalDeletedTrialIdsSet = new Set() } = {}
+) {
+  if (!localT || !remoteT) return false;
+  const locTime = Number(localT.updatedAt) || 0;
+  const remTime = Number(remoteT.updatedAt) || 0;
+  const remNewer = remTime >= locTime;
+  const remStrictlyNewerAndCleanLocal = !isLocalDirty && remTime > locTime;
+  let changed = false;
+
+  const mergedCleared = {
+    ...(localT._clearedFields || {}),
+    ...(remoteT._clearedFields || {})
+  };
+  for (const [ck, cTs] of Object.entries(localT._clearedFields || {})) {
+    const rTs = Number(remoteT._clearedFields?.[ck]) || 0;
+    mergedCleared[ck] = Math.max(Number(cTs) || 0, rTs);
+  }
+  if (Object.keys(mergedCleared).length > 0) {
+    if (JSON.stringify(localT._clearedFields || {}) !== JSON.stringify(mergedCleared)) {
+      localT._clearedFields = mergedCleared;
+      changed = true;
+    }
+  }
+
+  const testDelTrialsSet = new Set([
+    ...Array.from(globalDeletedTrialIdsSet),
+    ...(Array.isArray(localT._deletedTrialIds) ? localT._deletedTrialIds.map(String) : []),
+    ...(Array.isArray(remoteT._deletedTrialIds) ? remoteT._deletedTrialIds.map(String) : [])
+  ]);
+  if (testDelTrialsSet.size > 0) {
+    const nextDelArr = Array.from(testDelTrialsSet);
+    const prevDelArr = Array.isArray(localT._deletedTrialIds) ? localT._deletedTrialIds : [];
+    if (nextDelArr.length !== prevDelArr.length) {
+      localT._deletedTrialIds = nextDelArr;
+      changed = true;
+    }
+  }
+
+  const mergeScalarProp = (prop) => {
+    const clearTs = Number(mergedCleared[prop]) || 0;
+    if (hasDefinedMetricVal(remoteT[prop])) {
+      if (clearTs > remTime) return;
+      if (!hasDefinedMetricVal(localT[prop]) || (remNewer && localT[prop] !== remoteT[prop])) {
+        localT[prop] = remoteT[prop];
+        changed = true;
+      }
+    } else if ((clearTs > locTime || remStrictlyNewerAndCleanLocal) && hasDefinedMetricVal(localT[prop])) {
+      if (prop === "weightKg" || prop === "heightCm" || prop === "comment") {
+        localT[prop] = "";
+        changed = true;
+      }
+    }
+  };
+
+  mergeScalarProp("weightKg");
+  mergeScalarProp("heightCm");
+  mergeScalarProp("date");
+  mergeScalarProp("roundLabel");
+  mergeScalarProp("name");
+  mergeScalarProp("comment");
+  mergeScalarProp("heightMode");
+
+  if (typeof remoteT.imtpAddBodyWeight === "boolean" && remNewer && localT.imtpAddBodyWeight !== remoteT.imtpAddBodyWeight) {
+    localT.imtpAddBodyWeight = remoteT.imtpAddBodyWeight;
+    changed = true;
+  }
+  if (typeof remoteT.invalidTest === "boolean" && remNewer && localT.invalidTest !== remoteT.invalidTest) {
+    localT.invalidTest = remoteT.invalidTest;
+    changed = true;
+  }
+  if (typeof remoteT.qcApproved === "boolean" && remNewer && localT.qcApproved !== remoteT.qcApproved) {
+    localT.qcApproved = remoteT.qcApproved;
+    changed = true;
+  }
+
+  if (Array.isArray(remoteT.activeModules)) {
+    if (remStrictlyNewerAndCleanLocal) {
+      if (JSON.stringify(localT.activeModules || []) !== JSON.stringify(remoteT.activeModules)) {
+        localT.activeModules = [...remoteT.activeModules];
+        changed = true;
+      }
+    } else if (remoteT.activeModules.length) {
+      const mergedMods = Array.from(new Set([...(localT.activeModules || []), ...remoteT.activeModules]));
+      if (mergedMods.length !== (localT.activeModules || []).length) {
+        localT.activeModules = mergedMods;
+        changed = true;
+      }
+    }
+  }
+
+  if (Array.isArray(remoteT.jumpReachVariants)) {
+    if (remStrictlyNewerAndCleanLocal) {
+      if (JSON.stringify(localT.jumpReachVariants || []) !== JSON.stringify(remoteT.jumpReachVariants)) {
+        localT.jumpReachVariants = [...remoteT.jumpReachVariants];
+        changed = true;
+      }
+    } else if (remoteT.jumpReachVariants.length) {
+      const mergedJr = Array.from(new Set([...(localT.jumpReachVariants || []), ...remoteT.jumpReachVariants]));
+      if (mergedJr.length !== (localT.jumpReachVariants || []).length) {
+        localT.jumpReachVariants = mergedJr;
+        changed = true;
+      }
+    }
+  }
+  if (Array.isArray(remoteT.allowedJrVariants) && remoteT.allowedJrVariants.length) {
+    const mergedAllowedJr = Array.from(new Set([...(localT.allowedJrVariants || []), ...remoteT.allowedJrVariants]));
+    if (mergedAllowedJr.length !== (localT.allowedJrVariants || []).length) {
+      localT.allowedJrVariants = mergedAllowedJr;
+      changed = true;
+    }
+  }
+
+  localT.equipment = { ...(localT.equipment || {}) };
+  if (hasDefinedMetricVal(remoteT.equipment?.tester)) {
+    if (!hasDefinedMetricVal(localT.equipment.tester) || (remNewer && localT.equipment.tester !== remoteT.equipment.tester)) {
+      localT.equipment.tester = remoteT.equipment.tester;
+      changed = true;
+    }
+  }
+  localT.moduleEquipment = { ...(localT.moduleEquipment || {}) };
+  for (const [mk, mv] of Object.entries(remoteT.moduleEquipment || {})) {
+    if (hasDefinedMetricVal(mv) && (!hasDefinedMetricVal(localT.moduleEquipment[mk]) || (remNewer && localT.moduleEquipment[mk] !== mv))) {
+      localT.moduleEquipment[mk] = mv;
+      changed = true;
+    }
+  }
+
+  localT.metrics = { ...(localT.metrics || {}) };
+  const allMetricKeys = new Set([
+    ...Object.keys(localT.metrics),
+    ...Object.keys(remoteT.metrics || {})
+  ]);
+  for (const k of allMetricKeys) {
+    const rVal = remoteT.metrics?.[k];
+    const lVal = localT.metrics?.[k];
+    const clearTs = Number(mergedCleared[k]) || 0;
+
+    if (hasDefinedMetricVal(rVal)) {
+      if (clearTs > remTime) {
+        if (hasDefinedMetricVal(lVal)) {
+          delete localT.metrics[k];
+          changed = true;
+        }
+        continue;
+      }
+      if (!hasDefinedMetricVal(lVal) || (remNewer && lVal !== rVal)) {
+        localT.metrics[k] = rVal;
+        changed = true;
+      }
+    } else if (hasDefinedMetricVal(lVal)) {
+      if (clearTs > locTime || remStrictlyNewerAndCleanLocal) {
+        delete localT.metrics[k];
+        changed = true;
+      }
+    }
+  }
+
+  localT.scalarTrials = { ...(localT.scalarTrials || {}) };
+  const allScalarKeys = new Set([
+    ...Object.keys(localT.scalarTrials),
+    ...Object.keys(remoteT.scalarTrials || {})
+  ]);
+  for (const k of allScalarKeys) {
+    const rArr = remoteT.scalarTrials?.[k];
+    const lArr = localT.scalarTrials?.[k];
+    const rHas = Array.isArray(rArr) && rArr.some(hasDefinedMetricVal);
+    const lHas = Array.isArray(lArr) && lArr.some(hasDefinedMetricVal);
+    const clearTs = Number(mergedCleared[k]) || 0;
+
+    if (rHas) {
+      if (clearTs > remTime) {
+        if (lHas) {
+          delete localT.scalarTrials[k];
+          changed = true;
+        }
+        continue;
+      }
+      if (!lHas || (remNewer && JSON.stringify(lArr) !== JSON.stringify(rArr))) {
+        localT.scalarTrials[k] = [...rArr];
+        changed = true;
+      }
+    } else if (lHas && (clearTs > locTime || remStrictlyNewerAndCleanLocal)) {
+      delete localT.scalarTrials[k];
+      changed = true;
+    }
+  }
+  if (remoteT.scalarTrialModes && typeof remoteT.scalarTrialModes === "object") {
+    localT.scalarTrialModes = { ...(localT.scalarTrialModes || {}) };
+    for (const [k, mode] of Object.entries(remoteT.scalarTrialModes)) {
+      if (mode && (!localT.scalarTrialModes[k] || remNewer) && localT.scalarTrialModes[k] !== mode) {
+        localT.scalarTrialModes[k] = mode;
+        changed = true;
+      }
+    }
+  }
+
+  localT.coupledTrials = { ...(localT.coupledTrials || {}) };
+  const allCoupledMods = new Set([
+    ...Object.keys(localT.coupledTrials),
+    ...Object.keys(remoteT.coupledTrials || {})
+  ]);
+  for (const modId of allCoupledMods) {
+    const rRuns = remoteT.coupledTrials?.[modId];
+    const lRuns = localT.coupledTrials?.[modId];
+    const rHas = Array.isArray(rRuns) && rRuns.length > 0;
+    const lHas = Array.isArray(lRuns) && lRuns.length > 0;
+    const clearTs = Number(mergedCleared[`__coupled_${modId}`]) || 0;
+
+    if (rHas) {
+      if (clearTs > remTime) {
+        if (lHas) {
+          localT.coupledTrials[modId] = [];
+          changed = true;
+        }
+        continue;
+      }
+      if (!lHas || (remNewer && JSON.stringify(lRuns) !== JSON.stringify(rRuns))) {
+        localT.coupledTrials[modId] = JSON.parse(JSON.stringify(rRuns));
+        changed = true;
+      }
+    } else if (lHas && (clearTs > locTime || remStrictlyNewerAndCleanLocal)) {
+      localT.coupledTrials[modId] = [];
+      changed = true;
+    }
+  }
+  if (remoteT.coupledTrialModes && typeof remoteT.coupledTrialModes === "object") {
+    localT.coupledTrialModes = { ...(localT.coupledTrialModes || {}) };
+    for (const [k, mode] of Object.entries(remoteT.coupledTrialModes)) {
+      if (mode && (!localT.coupledTrialModes[k] || remNewer) && localT.coupledTrialModes[k] !== mode) {
+        localT.coupledTrialModes[k] = mode;
+        changed = true;
+      }
+    }
+  }
+
+  localT.trialsByModule = { ...(localT.trialsByModule || {}) };
+  const allFpModIds = new Set([
+    ...Object.keys(localT.trialsByModule),
+    ...Object.keys(remoteT.trialsByModule || {})
+  ]);
+
+  for (const modId of allFpModIds) {
+    const remModObj = remoteT.trialsByModule?.[modId];
+    const locModObj = localT.trialsByModule?.[modId];
+    const remTrials = (Array.isArray(remModObj?.trials) ? remModObj.trials : []).filter(
+      (tr) => tr && !testDelTrialsSet.has(String(tr.id || ""))
+    );
+    const locTrialsRaw = Array.isArray(locModObj?.trials) ? locModObj.trials : [];
+    const locTrialsClean = locTrialsRaw.filter((tr) => tr && !testDelTrialsSet.has(String(tr.id || "")));
+
+    if (locTrialsClean.length !== locTrialsRaw.length && locModObj) {
+      locModObj.trials = locTrialsClean;
+      changed = true;
+    }
+
+    if (!remTrials.length) {
+      if (locTrialsClean.length > 0 && remStrictlyNewerAndCleanLocal) {
+        localT.trialsByModule[modId] = { ...(remModObj || locModObj), selectionMode: "best", trials: [] };
+        changed = true;
+      }
+      continue;
+    }
+
+    if (!locModObj || !locTrialsClean.length) {
+      localT.trialsByModule[modId] = {
+        ...JSON.parse(JSON.stringify(remModObj)),
+        trials: JSON.parse(JSON.stringify(remTrials))
+      };
+      changed = true;
+      continue;
+    }
+
+    let nextList = [];
+    if (remStrictlyNewerAndCleanLocal) {
+      nextList = remTrials.map((rTr) => {
+        const lMatch = locTrialsClean.find(
+          (x) => (rTr.id && x.id === rTr.id) || (rTr.fileName && x.fileName && x.fileName === rTr.fileName)
+        );
+        if (!lMatch) return JSON.parse(JSON.stringify(rTr));
+        const lRows = Array.isArray(lMatch.rowsEncoded) ? lMatch.rowsEncoded : [];
+        const rRows = Array.isArray(rTr.rowsEncoded) ? rTr.rowsEncoded : [];
+        return {
+          ...lMatch,
+          ...JSON.parse(JSON.stringify(rTr)),
+          rowsEncoded: lRows.length >= rRows.length ? lRows : rRows
+        };
+      });
+    } else {
+      nextList = [...locTrialsClean];
+      for (const rTr of remTrials) {
+        const matchIdx = nextList.findIndex(
+          (x) => (rTr.id && x.id === rTr.id) || (rTr.fileName && x.fileName && x.fileName === rTr.fileName)
+        );
+        if (matchIdx === -1) {
+          nextList.push(JSON.parse(JSON.stringify(rTr)));
+        } else if (remNewer) {
+          const lTr = nextList[matchIdx];
+          const lRows = Array.isArray(lTr.rowsEncoded) ? lTr.rowsEncoded : [];
+          const rRows = Array.isArray(rTr.rowsEncoded) ? rTr.rowsEncoded : [];
+          nextList[matchIdx] = {
+            ...lTr,
+            ...JSON.parse(JSON.stringify(rTr)),
+            rowsEncoded: lRows.length >= rRows.length ? lRows : rRows
+          };
+        }
+      }
+    }
+
+    const nextMode = (remNewer && remModObj?.selectionMode) ? remModObj.selectionMode : locModObj.selectionMode;
+    const nextSelId = (remNewer && remModObj?.selectedTrialId !== undefined) ? remModObj.selectedTrialId : locModObj.selectedTrialId;
+
+    if (
+      JSON.stringify(locModObj.trials) !== JSON.stringify(nextList) ||
+      locModObj.selectionMode !== nextMode ||
+      locModObj.selectedTrialId !== nextSelId
+    ) {
+      locModObj.trials = nextList;
+      if (nextMode) locModObj.selectionMode = nextMode;
+      if (nextSelId !== undefined) locModObj.selectedTrialId = nextSelId;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    localT.updatedAt = Math.max(locTime, remTime, 1);
+    try {
+      recomputeTestSessionMetrics(localT, labSettings);
+    } catch {}
+  }
+  return changed;
+}
+
+export function mergeSingleRemoteAthleteIntoLocal(
+  localAth,
+  remoteAth,
+  { deletedTestIdsSet = new Set(), deletedTrialIdsSet = new Set(), isLocalDirty = false, labSettings = null } = {}
+) {
+  if (!localAth || !remoteAth) return false;
+  const locAthTime = Number(localAth.updatedAt) || 0;
+  const remAthTime = Number(remoteAth.updatedAt) || 0;
+  const remAthNewer = remAthTime > locAthTime;
+  let changed = false;
+
+  localAth.profile = localAth.profile || {};
+  const lp = localAth.profile;
+  const rp = remoteAth.profile || {};
+
+  for (const field of ["name", "sex", "dob", "email", "disciplineId", "category"]) {
+    if (hasDefinedMetricVal(rp[field])) {
+      if (!hasDefinedMetricVal(lp[field]) || (remAthNewer && lp[field] !== rp[field])) {
+        lp[field] = rp[field];
+        changed = true;
+      }
+    } else if (!isLocalDirty && remAthNewer && (field === "dob" || field === "email") && hasDefinedMetricVal(lp[field])) {
+      lp[field] = "";
+      changed = true;
+    }
+  }
+
+  if (typeof rp.archived === "boolean" && remAthNewer && lp.archived !== rp.archived) {
+    lp.archived = rp.archived;
+    changed = true;
+  }
+  if (typeof rp.consentAccepted === "boolean") {
+    if (rp.consentAccepted && !lp.consentAccepted) {
+      lp.consentAccepted = true;
+      lp.consentAcceptedAt = lp.consentAcceptedAt || rp.consentAcceptedAt || Date.now();
+      changed = true;
+    } else if (!rp.consentAccepted && lp.consentAccepted && !isLocalDirty && remAthNewer) {
+      lp.consentAccepted = false;
+      lp.consentAcceptedAt = null;
+      changed = true;
+    }
+  }
+
+  const locTags = parseAthleteTags(lp);
+  const remTags = parseAthleteTags(rp);
+  if (!isLocalDirty && remAthNewer) {
+    if (JSON.stringify(locTags) !== JSON.stringify(remTags)) {
+      lp.tags = [...remTags];
+      lp.groupTag = remTags.join(", ");
+      changed = true;
+    }
+  } else if (remTags.length) {
+    const seenLow = new Set(locTags.map((t) => t.toLowerCase()));
+    let tagAdded = false;
+    for (const rt of remTags) {
+      if (!seenLow.has(rt.toLowerCase())) {
+        seenLow.add(rt.toLowerCase());
+        locTags.push(rt);
+        tagAdded = true;
+      }
+    }
+    if (tagAdded) {
+      lp.tags = locTags;
+      lp.groupTag = locTags.join(", ");
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(rp.aliases) && rp.aliases.length) {
+    const mergedAliases = Array.from(new Set([...(lp.aliases || []), ...rp.aliases]));
+    if (mergedAliases.length !== (lp.aliases || []).length) {
+      lp.aliases = mergedAliases;
+      changed = true;
+    }
+  }
+  if (rp.externalIds && typeof rp.externalIds === "object") {
+    lp.externalIds = { ...(lp.externalIds || {}) };
+    for (const [sys, vals] of Object.entries(rp.externalIds)) {
+      const rArr = Array.isArray(vals) ? vals : (vals ? [vals] : []);
+      const lArr = Array.isArray(lp.externalIds[sys]) ? lp.externalIds[sys] : (lp.externalIds[sys] ? [lp.externalIds[sys]] : []);
+      const unionArr = Array.from(new Set([...lArr, ...rArr]));
+      if (unionArr.length !== lArr.length) {
+        lp.externalIds[sys] = unionArr;
+        changed = true;
+      }
+    }
+  }
+
+  localAth.tests = Array.isArray(localAth.tests) ? localAth.tests : [];
+  if (deletedTestIdsSet.size > 0) {
+    const bLen = localAth.tests.length;
+    localAth.tests = localAth.tests.filter((t) => !deletedTestIdsSet.has(String(t?.id || "")));
+    if (localAth.tests.length !== bLen) changed = true;
+  }
+
+  const normLbl = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+  for (const remT of remoteAth.tests || []) {
+    if (!remT || (remT.id && deletedTestIdsSet.has(String(remT.id)))) continue;
+    const remRl = normLbl(remT.roundLabel || remT.name);
+
+    const existingT = localAth.tests.find((t) => {
+      if (remT.id && t.id === remT.id) return true;
+      const locRl = normLbl(t.roundLabel || t.name);
+      if (remRl && locRl && remRl === locRl) return true;
+      return false;
+    });
+
+    if (!existingT) {
+      const copyT = JSON.parse(JSON.stringify(remT));
+      if (deletedTrialIdsSet.size > 0 && copyT.trialsByModule) {
+        for (const bucket of Object.values(copyT.trialsByModule)) {
+          if (Array.isArray(bucket?.trials)) {
+            bucket.trials = bucket.trials.filter((tr) => !deletedTrialIdsSet.has(String(tr?.id || "")));
+          }
+        }
+      }
+      try { recomputeTestSessionMetrics(copyT, labSettings); } catch {}
+      localAth.tests.push(copyT);
+      changed = true;
+    } else {
+      const testChanged = mergeTestSessionGranular(existingT, remT, labSettings, {
+        isLocalDirty,
+        globalDeletedTrialIdsSet: deletedTrialIdsSet
+      });
+      if (testChanged) changed = true;
+    }
+  }
+
+  if (changed) {
+    localAth.tests.sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+    localAth.updatedAt = Math.max(locAthTime, remAthTime, 1);
+  } else if (remAthTime > locAthTime) {
+    localAth.updatedAt = remAthTime;
+  }
+
+  return changed;
+}
+
+export function mergeRemoteLabSettingsIntoLocal(localSettings, remoteSync, { deletedIds = null, isLocalMetaDirty = false } = {}) {
+  if (!localSettings || !remoteSync) return false;
+  let changed = false;
+  const normKey = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+
+  const delTeamsSet = new Set((deletedIds?.teams || []).map(String));
+  const delDiscsSet = new Set((deletedIds?.disciplines || []).map(String));
+  const delPrSet = new Set((deletedIds?.plannedRounds || []).map((s) => String(s || "").toLowerCase()));
+
+  if (delTeamsSet.size > 0 && Array.isArray(localSettings.teams)) {
+    const before = localSettings.teams.length;
+    localSettings.teams = localSettings.teams.filter((t) => !delTeamsSet.has(String(t?.id || "")));
+    if (localSettings.teams.length !== before) changed = true;
+  }
+  if (delDiscsSet.size > 0 && Array.isArray(localSettings.disciplines)) {
+    const before = localSettings.disciplines.length;
+    localSettings.disciplines = localSettings.disciplines.filter((d) => !delDiscsSet.has(String(d?.id || "")));
+    if (localSettings.disciplines.length !== before) changed = true;
+  }
+
+  if (Array.isArray(remoteSync.teams) && remoteSync.teams.length) {
+    localSettings.teams = Array.isArray(localSettings.teams) ? localSettings.teams : [];
+    for (const rTm of remoteSync.teams) {
+      if (!rTm || (!rTm.name && !rTm.tag)) continue;
+      if (rTm.id && delTeamsSet.has(String(rTm.id))) continue;
+
+      const rTagKey = normKey(rTm.tag || rTm.name);
+      const locTm = localSettings.teams.find(
+        (t) => (rTm.id && t.id === rTm.id) || normKey(t.tag || t.name) === rTagKey
+      );
+      const isRoundTombstoned = (tmObj, prObj) => {
+        const rk = normKey(prObj?.roundLabel || prObj?.name);
+        if (!rk) return false;
+        return (
+          delPrSet.has(makePlannedRoundTombstoneKey(tmObj?.id, rk)) ||
+          delPrSet.has(makePlannedRoundTombstoneKey(tmObj?.tag || tmObj?.name, rk))
+        );
+      };
+
+      if (!locTm) {
+        const copyTm = JSON.parse(JSON.stringify(rTm));
+        if (Array.isArray(copyTm.plannedRounds) && delPrSet.size > 0) {
+          copyTm.plannedRounds = copyTm.plannedRounds.filter((pr) => !isRoundTombstoned(copyTm, pr));
+        }
+        localSettings.teams.push(copyTm);
+        changed = true;
+      } else {
+        const rUpd = Number(rTm.updatedAt) || 0;
+        const lUpd = Number(locTm.updatedAt) || 0;
+        if (rUpd > lUpd || (!isLocalMetaDirty && rUpd >= lUpd)) {
+          for (const k of ["name", "tag", "disciplineId", "teamCategory", "sex", "createdAt"]) {
+            if (hasDefinedMetricVal(rTm[k]) && locTm[k] !== rTm[k]) {
+              locTm[k] = rTm[k];
+              changed = true;
+            }
+          }
+          if (Array.isArray(rTm.customModules) || rTm.customModules === null) {
+            if (JSON.stringify(locTm.customModules) !== JSON.stringify(rTm.customModules)) {
+              locTm.customModules = rTm.customModules ? [...rTm.customModules] : null;
+              changed = true;
+            }
+          }
+          if (rUpd > lUpd) locTm.updatedAt = rUpd;
+        } else if (!locTm.teamCategory && rTm.teamCategory) {
+          locTm.teamCategory = rTm.teamCategory;
+          changed = true;
+        }
+
+        locTm.plannedRounds = Array.isArray(locTm.plannedRounds) ? locTm.plannedRounds : [];
+        if (delPrSet.size > 0) {
+          const bPr = locTm.plannedRounds.length;
+          locTm.plannedRounds = locTm.plannedRounds.filter((pr) => !isRoundTombstoned(locTm, pr));
+          if (locTm.plannedRounds.length !== bPr) changed = true;
+        }
+
+        if (Array.isArray(rTm.plannedRounds)) {
+          for (const rPr of rTm.plannedRounds) {
+            if (isRoundTombstoned(locTm, rPr) || isRoundTombstoned(rTm, rPr)) continue;
+            const rLbl = normKey(rPr?.roundLabel || rPr?.name);
+            if (!rLbl) continue;
+            const exPrIdx = locTm.plannedRounds.findIndex((p) => normKey(p?.roundLabel || p?.name) === rLbl);
+            if (exPrIdx === -1) {
+              locTm.plannedRounds.push(JSON.parse(JSON.stringify(rPr)));
+              changed = true;
+            } else {
+              const exPr = locTm.plannedRounds[exPrIdx];
+              if ((Number(rPr.updatedAt) || 0) > (Number(exPr.updatedAt) || 0) && JSON.stringify(exPr) !== JSON.stringify(rPr)) {
+                locTm.plannedRounds[exPrIdx] = JSON.parse(JSON.stringify(rPr));
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(remoteSync.disciplines) && remoteSync.disciplines.length) {
+    localSettings.disciplines = Array.isArray(localSettings.disciplines) ? localSettings.disciplines : [];
+    for (const rD of remoteSync.disciplines) {
+      if (!rD?.id || delDiscsSet.has(String(rD.id))) continue;
+      const idx = localSettings.disciplines.findIndex((d) => d.id === rD.id);
+      if (idx === -1) {
+        localSettings.disciplines.push(JSON.parse(JSON.stringify(rD)));
+        changed = true;
+      } else if ((Number(rD.updatedAt) || 0) >= (Number(localSettings.disciplines[idx].updatedAt) || 0) && !isLocalMetaDirty) {
+        if (JSON.stringify(localSettings.disciplines[idx]) !== JSON.stringify(rD)) {
+          localSettings.disciplines[idx] = JSON.parse(JSON.stringify(rD));
+          changed = true;
+        }
+      } else if ((Number(rD.updatedAt) || 0) > (Number(localSettings.disciplines[idx].updatedAt) || 0)) {
+        if (JSON.stringify(localSettings.disciplines[idx]) !== JSON.stringify(rD)) {
+          localSettings.disciplines[idx] = JSON.parse(JSON.stringify(rD));
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(remoteSync.customTestModules) && remoteSync.customTestModules.length) {
+    localSettings.customTestModules = Array.isArray(localSettings.customTestModules) ? localSettings.customTestModules : [];
+    for (const rM of remoteSync.customTestModules) {
+      if (!rM?.id) continue;
+      const idx = localSettings.customTestModules.findIndex((m) => m.id === rM.id);
+      if (idx === -1) {
+        localSettings.customTestModules.push(JSON.parse(JSON.stringify(rM)));
+        changed = true;
+      } else if ((Number(rM.updatedAt) || 0) > (Number(localSettings.customTestModules[idx].updatedAt) || 0)) {
+        localSettings.customTestModules[idx] = JSON.parse(JSON.stringify(rM));
+        changed = true;
+      }
+    }
+  }
+
+  if (remoteSync.knownEquipmentByCat && typeof remoteSync.knownEquipmentByCat === "object") {
+    localSettings.knownEquipmentByCat = { ...(localSettings.knownEquipmentByCat || {}) };
+    for (const [cat, arr] of Object.entries(remoteSync.knownEquipmentByCat)) {
+      if (!Array.isArray(arr)) continue;
+      const cur = Array.isArray(localSettings.knownEquipmentByCat[cat]) ? localSettings.knownEquipmentByCat[cat] : [];
+      const union = Array.from(new Set([...cur, ...arr])).filter(Boolean);
+      if (union.length !== cur.length) {
+        localSettings.knownEquipmentByCat[cat] = union;
+        changed = true;
+      }
+    }
+  }
+
+  const mergeStringSetField = (key) => {
+    if (!Array.isArray(remoteSync[key])) return;
+    const cur = Array.isArray(localSettings[key]) ? localSettings[key] : [];
+    const union = Array.from(new Set([...cur, ...remoteSync[key]])).filter(Boolean);
+    if (union.length !== cur.length) {
+      localSettings[key] = union;
+      changed = true;
+    }
+  };
+  mergeStringSetField("knownTesters");
+  mergeStringSetField("knownTeamCategories");
+  mergeStringSetField("dismissedMergePairs");
+  mergeStringSetField("doNotMergeIds");
+
+  return changed;
+}
 
 // ==================== APP-ID & SCHEMA-VERSION SIKRING VED JSON EKSPORT / IMPORT ====================
 export function summarizeBackupJson(obj) {
@@ -2672,7 +3724,7 @@ export function summarizeBackupJson(obj) {
   };
 }
 
-export function stampBackupEnvelope(stateObj, appVersion = "v46") {
+export function stampBackupEnvelope(stateObj, appVersion = "v51") {
   const cleanCopy = { ...(stateObj || {}) };
   delete cleanCopy._storedInIndexedDb;
   delete cleanCopy._isUnsavedSeedFallback;

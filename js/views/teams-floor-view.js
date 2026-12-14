@@ -20,10 +20,10 @@ import {
   isDefaultFloorIpadModule,
   normalizeSexValue,
   uid
-} from "../storage.js?v=46";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=46";
-import { attachDragSort } from "../dnd-sortable.js?v=46";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=46";
+} from "../storage.js?v=51";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
+import { attachDragSort } from "../dnd-sortable.js?v=51";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=51";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -38,7 +38,7 @@ import {
   makeCanonicalMergePairKey,
   compareAthleteDobs,
   normName
-} from "../ezejump-importer.js?v=46";
+} from "../ezejump-importer.js?v=51";
 
 let activeSubTab = "teams_list"; // 'teams_list' | 'merge' | 'disciplines'
 
@@ -93,6 +93,10 @@ let selectedTeamForMerge = "__all__";
 let swappedPairs = new Set();
 let manualKeepId = "";
 let manualMergeId = "";
+let manualKeepQuery = "";
+let manualMergeQuery = "";
+let manualOpenPicker = ""; // '' | 'keep' | 'merge'
+let mergeOutsideClickBound = false;
 let mergeNoticeMsg = "";
 let showDismissedMergeDrawer = false;
 
@@ -1123,28 +1127,74 @@ export function renderTeamsFloorView({
 
           <div class="divider"></div>
 
-          <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:10px;padding:14px;">
-            <h3 style="font-size:13.5px;margin-bottom:4px;">🛠️ Manuel fletning af 2 personer</h3>
-            <div class="grid-2col mb-12 mt-8">
-              <div class="form-field">
-                <label style="color:#15803d;font-weight:800;">1. Behold denne hovedprofil</label>
-                <select id="manualKeepAthSel" class="select-input" style="border-color:#86efac;background:#f0fdf4;font-weight:700;">
-                  <option value="">Vælg hovedprofil...</option>
-                  ${mergePool.slice().sort((a, b) => (a.profile?.name || "").localeCompare(b.profile?.name || "", "da")).map((a) => `
-                    <option value="${esc(a.id)}" ${manualKeepId === a.id ? "selected" : ""}>${esc(a.profile?.name)}${a.profile?.dob ? ` · 🎂 ${esc(a.profile.dob)}` : ""} (${(a.tests || []).length} runder)</option>
-                  `).join("")}
-                </select>
-              </div>
-              <div class="form-field">
-                <label style="color:#6b21a8;font-weight:800;">2. Flet denne profil ind i hovedprofilen</label>
-                <select id="manualMergeAthSel" class="select-input" style="border-color:#d8b4fe;background:#faf5ff;font-weight:700;">
-                  <option value="">Vælg profil der skal flettes ind...</option>
-                  ${mergePool.filter((a) => a.id !== manualKeepId).sort((a, b) => (a.profile?.name || "").localeCompare(b.profile?.name || "", "da")).map((a) => `
-                    <option value="${esc(a.id)}" ${manualMergeId === a.id ? "selected" : ""}>${esc(a.profile?.name)}${a.profile?.dob ? ` · 🎂 ${esc(a.profile.dob)}` : ""} (${(a.tests || []).length} runder)</option>
-                  `).join("")}
-                </select>
-              </div>
-            </div>
+          ${(() => {
+            const renderMiniMergeCombo = ({ role, selectedId, excludeId, borderCol, bgCol, placeholder }) => {
+              const selectedAth = selectedId ? mergePool.find((a) => a.id === selectedId) : null;
+              return `
+                <div class="athlete-search-box manual-merge-combo" data-mrole="${role}" style="width:100%;max-width:none;position:relative;">
+                  ${selectedAth ? `
+                    <div class="flex-between" style="height:36px;padding:0 10px;border-radius:8px;border:1.5px solid ${borderCol};background:${bgCol};font-size:12.5px;">
+                      <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                        <strong>${esc(selectedAth.profile?.name)}</strong>
+                        <span class="help-text" style="margin-left:5px;">
+                          ${esc(selectedAth.profile?.groupTag || "Intet hold")}${selectedAth.profile?.dob ? ` · 🎂 ${esc(selectedAth.profile.dob)}` : ""} (${(selectedAth.tests || []).length} runder)
+                        </span>
+                      </div>
+                      <button type="button" class="btn btn-ghost btn-xs clear-manual-merge-pick-btn" data-mrole="${role}" title="Skift valgt person" style="padding:2px 6px;flex-shrink:0;">✕ Skift</button>
+                    </div>
+                  ` : `
+                    <div style="position:relative;display:flex;align-items:center;width:100%;">
+                      <input
+                        type="text"
+                        id="${role === "keep" ? "manualKeepSearchInp" : "manualMergeSearchInp"}"
+                        class="text-input manual-merge-search-inp"
+                        data-mrole="${role}"
+                        data-exclude="${esc(excludeId || "")}"
+                        value="${esc(role === "keep" ? manualKeepQuery : manualMergeQuery)}"
+                        placeholder="${esc(placeholder)}"
+                        autocomplete="off"
+                        style="width:100%;padding-right:32px;border-color:${borderCol};background:${bgCol};font-weight:700;"
+                      />
+                      <button type="button" class="athlete-dd-btn manual-merge-dd-toggle" data-mrole="${role}" tabindex="-1" title="Vis de 30 seneste i puljen" style="position:absolute;right:4px;">▾</button>
+                    </div>
+                    <div class="athlete-dd-menu manual-merge-dd-menu ${manualOpenPicker === role ? "" : "hidden"}" data-mmenu="${role}" style="width:100%;max-height:280px;overflow-y:auto;z-index:40;"></div>
+                  `}
+                </div>
+              `;
+            };
+
+            return `
+              <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:10px;padding:14px;">
+                <div class="flex-between mb-4" style="gap:8px;flex-wrap:wrap;">
+                  <h3 style="font-size:13.5px;margin:0;">🛠️ Manuel fletning af 2 personer</h3>
+                  <span class="help-text" style="font-size:11.5px;">Viser de 30 seneste ved klik — skriv navn, hold eller fødselsdato for at søge blandt alle (${mergePool.length})</span>
+                </div>
+                <div class="grid-2col mb-12 mt-8">
+                  <div class="form-field">
+                    <label style="color:#15803d;font-weight:800;">1. Behold denne hovedprofil</label>
+                    ${renderMiniMergeCombo({
+                      role: "keep",
+                      selectedId: manualKeepId,
+                      excludeId: "",
+                      borderCol: "#86efac",
+                      bgCol: "#f0fdf4",
+                      placeholder: "Søg eller vælg hovedprofil..."
+                    })}
+                  </div>
+                  <div class="form-field">
+                    <label style="color:#6b21a8;font-weight:800;">2. Flet denne profil ind i hovedprofilen</label>
+                    ${renderMiniMergeCombo({
+                      role: "merge",
+                      selectedId: manualMergeId,
+                      excludeId: manualKeepId,
+                      borderCol: "#d8b4fe",
+                      bgCol: "#faf5ff",
+                      placeholder: "Søg profil der skal flettes ind..."
+                    })}
+                  </div>
+                </div>
+            `;
+          })()}
             ${(() => {
               if (!manualKeepId || !manualMergeId || manualKeepId === manualMergeId) return "";
               const mKeep = mergePool.find((a) => a.id === manualKeepId);
@@ -1367,7 +1417,7 @@ export function renderTeamsFloorView({
           if (nameInp) nameInp.focus();
           return;
         }
-        const newTm = { id: uid("team"), name, tag: name, disciplineId: discId, teamCategory: teamCatVal, sex: sexVal, createdAt: createdAtVal, customModules: null };
+        const newTm = { id: uid("team"), name, tag: name, disciplineId: discId, teamCategory: teamCatVal, sex: sexVal, createdAt: createdAtVal, customModules: null, updatedAt: Date.now() };
         state.labSettings.teams.push(newTm);
         showNewTeamDrawer = false;
         teamBannerMsg = `✓ Holdet "${name}" er oprettet.`;
@@ -1535,6 +1585,7 @@ export function renderTeamsFloorView({
         tm.customModules = (editingTeamUseOverride && editingTeamDraftMods.length > 0)
           ? [...editingTeamDraftMods]
           : null;
+        tm.updatedAt = Date.now();
 
         const touchedAthletes = [];
         for (const a of state.athletes || []) {
@@ -1559,7 +1610,12 @@ export function renderTeamsFloorView({
     });
     container.querySelectorAll(".confirm-del-team-btn").forEach((btn) => {
       btn.onclick = () => {
-        state.labSettings.teams = state.labSettings.teams.filter((t) => t.id !== btn.dataset.tmid);
+        const delId = String(btn.dataset.tmid || "");
+        if (delId) {
+          state.deletedIds = state.deletedIds || {};
+          state.deletedIds.teams = Array.from(new Set([...(state.deletedIds.teams || []), delId]));
+        }
+        state.labSettings.teams = state.labSettings.teams.filter((t) => t.id !== delId);
         confirmingDeleteTeamId = null;
         onMutate({ syncMeta: true, rerender: true });
       };
@@ -1611,7 +1667,15 @@ export function renderTeamsFloorView({
             } else {
               const file = files[0];
               let matrix = [];
-              if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
+              if (/\.(xlsx|xls)$/i.test(file.name)) {
+                if (!window.XLSX) {
+                  const off = typeof navigator !== "undefined" && navigator.onLine === false;
+                  throw new Error(
+                    off
+                      ? "Du er offline, og Excel-modulet (.xlsx) er ikke cachet endnu. Gem arket som .CSV i Excel (.csv og .acp virker 100% offline), eller åbn appen med internet én gang."
+                      : "Excel-modulet (SheetJS) kunne ikke hentes — gem filen som .CSV i stedet."
+                  );
+                }
                 const buf = await file.arrayBuffer();
                 const wb = window.XLSX.read(buf, { type: "array" });
                 matrix = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false });
@@ -1778,7 +1842,16 @@ export function renderTeamsFloorView({
           fInp.onchange = async (e) => {
             const file = e.target.files?.[0];
             if (!file) return;
-            if (/\.(xlsx|xls)$/i.test(file.name) && window.XLSX) {
+            if (/\.(xlsx|xls)$/i.test(file.name)) {
+              if (!window.XLSX) {
+                const off = typeof navigator !== "undefined" && navigator.onLine === false;
+                teamBannerMsg = off
+                  ? "📴 Du er offline, og Excel-modulet (.xlsx) er ikke cachet i denne browser endnu. Gem deltagerlisten som .CSV (eller indsæt navnene direkte i tekstfeltet — det virker 100% offline)."
+                  : "⚠️ Excel-modulet (SheetJS) kunne ikke indlæses — gem listen som .CSV eller indsæt navnene i tekstfeltet.";
+                e.target.value = "";
+                rerenderSelf();
+                return;
+              }
               const buf = await file.arrayBuffer();
               const wb = window.XLSX.read(buf, { type: "array" });
               csvPreviewRows = extractRosterFromMatrix(window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false }), { state, team: impTeam });
@@ -1965,15 +2038,146 @@ export function renderTeamsFloorView({
         }
       };
     });
-    container.querySelector("#manualKeepAthSel").onchange = (e) => {
-      manualKeepId = e.target.value;
-      if (manualMergeId === manualKeepId) manualMergeId = "";
-      rerenderSelf();
+    if (!mergeOutsideClickBound && typeof document !== "undefined") {
+      mergeOutsideClickBound = true;
+      document.addEventListener("pointerdown", (e) => {
+        if (!e.target?.closest?.(".manual-merge-combo")) {
+          manualOpenPicker = "";
+          document.querySelectorAll(".manual-merge-dd-menu:not(.hidden)").forEach((el) => el.classList.add("hidden"));
+        }
+      });
+    }
+
+    const getRecencyMs = (a) => {
+      let best = Number(a?.updatedAt) || 0;
+      for (const t of a?.tests || []) {
+        const tu = Number(t?.updatedAt) || 0;
+        if (tu > best) best = tu;
+        if (t?.date) {
+          const dm = Date.parse(t.date);
+          if (Number.isFinite(dm) && dm > best) best = dm;
+        }
+      }
+      return best;
     };
-    container.querySelector("#manualMergeAthSel").onchange = (e) => {
-      manualMergeId = e.target.value;
-      rerenderSelf();
+
+    const populateMiniMergeMenu = (role, rawQuery = "") => {
+      const menuEl = container.querySelector(`.manual-merge-dd-menu[data-mmenu="${role}"]`);
+      if (!menuEl) return;
+      const q = String(rawQuery || "").trim().toLowerCase();
+      const excludeId = role === "merge" ? manualKeepId : "";
+      const basePool = mergePool.filter((a) => a.id !== excludeId);
+
+      let matches = [];
+      if (!q) {
+        matches = [...basePool].sort((a, b) => {
+          const diff = getRecencyMs(b) - getRecencyMs(a);
+          if (diff !== 0) return diff;
+          return String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da");
+        });
+      } else {
+        const toks = q.split(/\s+/).filter(Boolean);
+        matches = basePool
+          .filter((a) => {
+            const hay = `${a.profile?.name || ""} ${a.profile?.groupTag || ""} ${a.profile?.dob || ""}`.toLowerCase();
+            return toks.every((t) => hay.includes(t));
+          })
+          .sort((a, b) => {
+            const aSt = String(a.profile?.name || "").toLowerCase().startsWith(q) ? 1 : 0;
+            const bSt = String(b.profile?.name || "").toLowerCase().startsWith(q) ? 1 : 0;
+            if (bSt !== aSt) return bSt - aSt;
+            return String(a.profile?.name || "").localeCompare(String(b.profile?.name || ""), "da");
+          });
+      }
+
+      const cap = q ? 45 : 30;
+      const shown = matches.slice(0, cap);
+      let html = "";
+      if (!q && shown.length > 0) {
+        html += `<div class="help-text" style="padding:5px 10px;font-size:10.5px;font-weight:700;text-transform:uppercase;background:#f8fafc;border-bottom:1px solid #e2e8f0;color:#64748b;">Seneste ${shown.length}${basePool.length > shown.length ? ` af ${basePool.length} — skriv for at søge` : ""}</div>`;
+      }
+      html += shown.map((a) => `
+        <button type="button" class="athlete-dd-option" data-mpickrole="${role}" data-mpickid="${esc(a.id)}">
+          <span><strong>${esc(a.profile?.name)}</strong>${a.profile?.dob ? ` <span class="help-text">· 🎂 ${esc(a.profile.dob)}</span>` : ""}</span>
+          <span class="help-text" style="font-size:11px;">${esc(a.profile?.groupTag || "Intet hold")} (${(a.tests || []).length})</span>
+        </button>
+      `).join("");
+
+      if (matches.length > cap) {
+        html += `<div class="help-text" style="padding:6px 10px;font-size:11px;border-top:1px dashed #e2e8f0;">Viser ${cap} af ${matches.length} — skriv mere i feltet for at indsnævre...</div>`;
+      }
+      menuEl.innerHTML = html || `<div class="help-text" style="padding:8px 10px;">Ingen matchende udøvere i puljen.</div>`;
+      menuEl.classList.remove("hidden");
+      manualOpenPicker = role;
+
+      menuEl.querySelectorAll("[data-mpickid]").forEach((opt) => {
+        opt.onclick = () => {
+          const pickedId = opt.dataset.mpickid;
+          if (role === "keep") {
+            manualKeepId = pickedId;
+            manualKeepQuery = "";
+            if (manualMergeId === manualKeepId) manualMergeId = "";
+          } else {
+            manualMergeId = pickedId;
+            manualMergeQuery = "";
+          }
+          manualOpenPicker = "";
+          rerenderSelf();
+        };
+      });
     };
+
+    container.querySelectorAll(".clear-manual-merge-pick-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const role = btn.dataset.mrole;
+        if (role === "keep") {
+          manualKeepId = "";
+          manualKeepQuery = "";
+        } else {
+          manualMergeId = "";
+          manualMergeQuery = "";
+        }
+        manualOpenPicker = role;
+        rerenderSelf();
+        const inpEl = container.querySelector(role === "keep" ? "#manualKeepSearchInp" : "#manualMergeSearchInp");
+        if (inpEl) inpEl.focus();
+      };
+    });
+
+    container.querySelectorAll(".manual-merge-search-inp").forEach((inp) => {
+      const role = inp.dataset.mrole;
+      inp.onfocus = () => {
+        container.querySelectorAll(".manual-merge-dd-menu").forEach((m) => {
+          if (m.dataset.mmenu !== role) m.classList.add("hidden");
+        });
+        populateMiniMergeMenu(role, inp.value);
+      };
+      inp.oninput = () => {
+        if (role === "keep") manualKeepQuery = inp.value;
+        else manualMergeQuery = inp.value;
+        populateMiniMergeMenu(role, inp.value);
+      };
+      if (manualOpenPicker === role) {
+        populateMiniMergeMenu(role, inp.value);
+      }
+    });
+
+    container.querySelectorAll(".manual-merge-dd-toggle").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const role = btn.dataset.mrole;
+        const menuEl = container.querySelector(`.manual-merge-dd-menu[data-mmenu="${role}"]`);
+        const inpEl = container.querySelector(role === "keep" ? "#manualKeepSearchInp" : "#manualMergeSearchInp");
+        if (!menuEl || menuEl.classList.contains("hidden")) {
+          if (inpEl) inpEl.focus();
+          populateMiniMergeMenu(role, inpEl?.value || "");
+        } else {
+          menuEl.classList.add("hidden");
+          manualOpenPicker = "";
+        }
+      };
+    });
+
     container.querySelector("#execManualMergeBtn").onclick = () => {
       if (!manualKeepId || !manualMergeId || manualKeepId === manualMergeId) return;
       const kName = (state.athletes || []).find((a) => a.id === manualKeepId)?.profile?.name || "";
@@ -2038,7 +2242,12 @@ export function renderTeamsFloorView({
     });
     container.querySelectorAll(".confirm-disc-del-btn").forEach((btn) => {
       btn.onclick = () => {
-        state.labSettings.disciplines = state.labSettings.disciplines.filter((x) => x.id !== btn.dataset.discid);
+        const delId = String(btn.dataset.discid || "");
+        if (delId) {
+          state.deletedIds = state.deletedIds || {};
+          state.deletedIds.disciplines = Array.from(new Set([...(state.deletedIds.disciplines || []), delId]));
+        }
+        state.labSettings.disciplines = state.labSettings.disciplines.filter((x) => x.id !== delId);
         confirmingDeleteDiscId = null;
         onMutate({ syncMeta: true, rerender: true });
       };

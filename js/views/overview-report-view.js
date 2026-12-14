@@ -3,8 +3,8 @@ import {
   getAllTestModules,
   getDisciplineById,
   STATIC_DEFAULT_LOGO_CANDIDATES
-} from "../storage.js?v=46";
-import { renderMiniSparkBars } from "../charts-svg.js?v=46";
+} from "../storage.js?v=51";
+import { renderMiniSparkBars } from "../charts-svg.js?v=51";
 
 let reportCompareMode = "first_to_last"; // 'first_to_last' | 'prev_to_last'
 let excludedTestIds = new Set();
@@ -498,7 +498,9 @@ export function renderOverviewReportView({ container, state, athlete }) {
     dlMenu?.classList.add("hidden");
     const sheetEl = container.querySelector("#feedbackSheetExportRoot");
     if (!sheetEl || typeof window.html2canvas !== "function") {
-      alert("html2canvas er ikke indlæst endnu — brug Udskriv / A4 PDF.");
+      alert(typeof navigator !== "undefined" && navigator.onLine === false
+        ? "📴 PNG-billedmodulet er ikke cachet i denne browser endnu, og du er offline.\n\nBrug 'Udskriv / Gem som A4 PDF' — den er indbygget og virker 100% offline!"
+        : "PNG-billedmodulet (html2canvas) er ikke indlæst endnu — brug 'Udskriv / Gem som A4 PDF'.");
       return;
     }
     dlMenuBtn.disabled = true;
@@ -703,7 +705,9 @@ export function openBatchFeedbackModal({ state, team, initialMode = "pdf" }) {
       const list = getTargetAthletes();
       if (!list.length) return;
       if (typeof window.html2canvas !== "function") {
-        alert("html2canvas er ikke indlæst endnu — brug A4 PDF / Print i stedet.");
+        alert(typeof navigator !== "undefined" && navigator.onLine === false
+          ? "📴 PNG-billedmodulet er ikke cachet i denne browser endnu, og du er offline.\n\nBrug 'Samlet A4 PDF / Udskriv' til venstre — den virker 100% offline!"
+          : "PNG-billedmodulet (html2canvas) kunne ikke indlæses — brug 'Samlet A4 PDF / Udskriv' i stedet.");
         return;
       }
 
