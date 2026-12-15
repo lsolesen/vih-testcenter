@@ -346,6 +346,30 @@
 .data-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .data-table th, .data-table td { padding: 6px 7px; border-bottom: 1px solid var(--border-color); text-align: left; vertical-align: middle; }
 .data-table th { background: var(--bg-subtle); font-weight: 700; color: var(--text-secondary); white-space: nowrap; }
+.data-table th.th-2line {
+  padding: 5px 7px;
+  vertical-align: bottom;
+  line-height: 1.2;
+}
+.th-2line-title {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.th-2line-unit {
+  display: block;
+  margin-top: 1px;
+  font-size: 10.2px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.trials-summary-table th,
+.trials-summary-table td {
+  padding: 6px 6px;
+}
 .data-table-dark th { background: #101e2c; color: #fff; font-size: 11.5px; }
 
 .cell-input { width: 64px; padding: 4px 5px; border: 1px solid var(--border-strong); border-radius: 4px; font-size: 12px; font-family: inherit; }
@@ -5644,26 +5668,42 @@
   margin-right: 2px;
 }
 .hub-search-inp {
-  width: 175px;
-  min-width: 140px;
-  flex: 1 1 155px;
-  max-width: 225px;
-  height: 31px;
-  font-size: 12.2px;
+  width: 165px;
+  min-width: 130px;
+  flex: 1 1 145px;
+  max-width: 210px;
+  height: 29px;
+  padding: 4px 8px;
+  font-size: 11.8px;
+  line-height: 1.2;
 }
 .hub-sel-xs {
   width: auto;
-  min-width: 92px;
-  max-width: 115px;
-  height: 31px;
-  font-size: 12px;
+  min-width: 88px;
+  max-width: 120px;
+  height: 29px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1.2;
 }
 .hub-sel-sm {
   width: auto;
-  min-width: 112px;
-  max-width: 158px;
-  height: 31px;
-  font-size: 12px;
+  min-width: 110px;
+  max-width: 165px;
+  height: 29px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+.hub-filter-row .select-input,
+.hub-filter-row .tag-picker-trigger {
+  font-size: 11.5px;
+  height: 29px;
+  padding: 3px 8px;
+  line-height: 1.2;
+}
+.tag-picker-wrap .tag-picker-trigger {
+  max-width: none;
 }
 .hub-filter-right {
   display: inline-flex;
@@ -6691,15 +6731,7 @@ details.test-module-details[open] .tmc-closed-only-pills {
   background: #fce7f3;
   border-color: #ec4899;
 }
-.bulk-sex-bar {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  padding: 2px 7px;
-}
+
 
 /* ===== v11: Analyse — Hold-sammenligning (Test A vs. Test B), Spaghetti/Gennemsnitskurver, Podiums & Komplet Matrix ===== */
 .ana-hero-controls {
@@ -7958,4 +7990,68 @@ details.test-module-details[open] .tmc-closed-only-pills {
   background: #f1f5f9;
   border-color: #cbd5e1;
   color: #64748b;
+}
+
+/* ==================== DRAG-AND-DROP TEAM / TAG HIERARCHY (v67) ==================== */
+.team-drag-grip {
+  cursor: grab;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  padding: 3px 4px;
+  border-radius: 5px;
+  user-select: none;
+  flex-shrink: 0;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+.team-drag-grip:hover {
+  color: #0284c7;
+  background: #e0f2fe;
+}
+.team-hub-row.is-dragging {
+  opacity: 0.48;
+  border-style: dashed;
+  border-color: #0284c7;
+}
+.team-folder-card {
+  border: 1.5px solid #bae6fd;
+  border-radius: 12px;
+  background: #f8fafc;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.team-folder-card.is-drop-target {
+  border-color: #0284c7;
+  border-style: dashed;
+  background: #e0f2fe;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.18);
+}
+.team-hub-row.is-drop-target {
+  border-color: #0284c7 !important;
+  border-style: dashed !important;
+  background: #f0f9ff !important;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.16);
+}
+.team-root-dropzone {
+  border: 1.5px dashed #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #475569;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.team-root-dropzone.is-drop-target {
+  border-color: #0284c7;
+  background: #e0f2fe;
+  color: #075985;
+  font-weight: 800;
 }

@@ -1,8 +1,69 @@
 // js/charts-svg.js — Biomekaniske SVG-grafer med visuelle analyse-streger (IMTP RFD, CMJ faser, DJ kontakt/svæv), Sparklines & Scatterplots
-import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=51";
+import { decodeCompactSeries, analyzeForceTrial } from "./acp-parser.js?v=69";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+// Kollisionsfri placering af top-labels over lodrette fasestreger (2 etager + vandret skub + pæn lederstreg)
+function renderCollisionFreeTopMarkers(items, { minLeft, maxRight, topPlotY }) {
+  if (!Array.isArray(items) || !items.length) return "";
+  const sorted = [...items]
+    .filter((it) => Number.isFinite(it.x))
+    .sort((a, b) => a.x - b.x);
+  if (!sorted.length) return "";
+
+  const rowEndX = [-Infinity, -Infinity];
+  const rowGap = 6;
+  const placed = sorted.map((it) => {
+    const estW = Math.max(36, Math.round(String(it.label || "").length * 5.9 + 11));
+    let cx = Math.max(minLeft + estW / 2, Math.min(maxRight - estW / 2, it.x));
+    let row = 0;
+
+    if (cx - estW / 2 >= rowEndX[0] + rowGap) {
+      row = 0;
+    } else if (cx - estW / 2 >= rowEndX[1] + rowGap) {
+      row = 1;
+    } else {
+      row = rowEndX[0] <= rowEndX[1] ? 0 : 1;
+      cx = Math.min(maxRight - estW / 2, rowEndX[row] + rowGap + estW / 2);
+    }
+    rowEndX[row] = Math.max(rowEndX[row], cx + estW / 2);
+    return { ...it, cx, estW, row };
+  });
+
+  // Hvis sidste label blev presset helt ud mod højre kant, skub overlappende naboer på samme række lidt mod venstre
+  for (let r = 0; r <= 1; r++) {
+    const rowItems = placed.filter((p) => p.row === r);
+    for (let i = rowItems.length - 2; i >= 0; i--) {
+      const cur = rowItems[i];
+      const nxt = rowItems[i + 1];
+      const maxCurCx = nxt.cx - nxt.estW / 2 - rowGap - cur.estW / 2;
+      if (cur.cx > maxCurCx) {
+        cur.cx = Math.max(minLeft + cur.estW / 2, maxCurCx);
+      }
+    }
+  }
+
+  let svg = "";
+  for (const p of placed) {
+    // Række 0 ligger tættest på grafen (nederst i topmargin), række 1 ligger en etage højere
+    const boxY = p.row === 0 ? topPlotY - 17 : topPlotY - 34;
+    const boxH = 14.5;
+    const boxBottom = boxY + boxH;
+    const fillBg = p.pillFill || "#ffffff";
+    const strokeCol = p.pillStroke || p.stroke || "#cbd5e1";
+    const textCol = p.textColor || "#0f1d2d";
+
+    if (p.row === 1 || Math.abs(p.cx - p.x) > 3.5) {
+      svg += `<path d="M${p.cx.toFixed(1)},${boxBottom.toFixed(1)} L${p.x.toFixed(1)},${topPlotY.toFixed(1)}" fill="none" stroke="${p.stroke || textCol}" stroke-width="1.15" stroke-opacity="0.72"/>`;
+    }
+    svg += `
+      <rect x="${(p.cx - p.estW / 2).toFixed(1)}" y="${boxY.toFixed(1)}" width="${p.estW}" height="${boxH}" rx="3.5" fill="${fillBg}" fill-opacity="0.96" stroke="${strokeCol}" stroke-width="1"/>
+      <text x="${p.cx.toFixed(1)}" y="${(boxY + 10.4).toFixed(1)}" text-anchor="middle" font-size="9.4" font-weight="800" fill="${textCol}">${esc(p.label)}</text>
+    `;
+  }
+  return svg;
 }
 
 export function renderForceCurveSvg(trial, {
@@ -11,7 +72,7 @@ export function renderForceCurveSvg(trial, {
   addBodyWeight = false,
   showPowerOverlay = true,
   width = 860,
-  height = 350
+  height = 376
 } = {}) {
   if (!trial) return `<div class="help-text">Intet forsøg valgt.</div>`;
   const series = Array.isArray(trial.series) && trial.series.length
@@ -19,25 +80,35 @@ export function renderForceCurveSvg(trial, {
     : decodeCompactSeries(trial.rowsEncoded || []);
   if (series.length < 10) return `<div class="help-text">Ingen rå kurvedata på dette forsøg.</div>`;
 
-  const analysis = analyzeForceTrial(trial, { bodyMassKg, heightMode, addBodyWeight, moduleId: trial.moduleId || '' });
+  const analysis = analyzeForceTrial(trial, { bodyMassKg, heightMode, addBodyWeight, moduleId: trial.moduleId || "" });
   const mk = analysis?.markers || {};
   const kind = analysis?.kind || trial.kind || "cmj";
   const offsetN = Number(mk.offsetN) || 0;
+  const hasRightPowerAxis = Boolean(showPowerOverlay && kind !== "imtp");
 
-  const padL = 56, padR = showPowerOverlay && kind !== "imtp" ? 58 : 24, padT = 28, padB = 38;
+  const padL = 74;
+  const padR = hasRightPowerAxis ? 76 : 26;
+  const padT = 40;
+  const padB = 50;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
   const tMin = series[0].t;
   const tMax = series[series.length - 1].t || 1;
 
+  const calPwr = Array.isArray(analysis?.calPwrArr) && analysis.calPwrArr.length === series.length
+    ? analysis.calPwrArr
+    : null;
+
   let fMin = 0, fMax = 500, pMin = -500, pMax = 1000;
-  for (const pt of series) {
+  for (let idx = 0; idx < series.length; idx++) {
+    const pt = series[idx];
     const f = pt.fz + offsetN;
+    const pw = calPwr ? calPwr[idx] : pt.pwr;
     if (f < fMin) fMin = f;
     if (f > fMax) fMax = f;
-    if (pt.pwr < pMin) pMin = pt.pwr;
-    if (pt.pwr > pMax) pMax = pt.pwr;
+    if (pw < pMin) pMin = pw;
+    if (pw > pMax) pMax = pw;
   }
   fMin = Math.min(0, Math.floor(fMin / 100) * 100);
   fMax = Math.ceil((fMax * 1.12) / 200) * 200;
@@ -54,21 +125,48 @@ export function renderForceCurveSvg(trial, {
     const fVal = fMin + ((fMax - fMin) * i) / yTicks;
     const yy = yOfF(fVal);
     gridSvg += `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${width - padR}" y2="${yy.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`;
-    gridSvg += `<text x="${padL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b" font-family="monospace">${Math.round(fVal)} N</text>`;
-    if (showPowerOverlay && kind !== "imtp") {
+    gridSvg += `<text x="${padL - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="10.8" fill="#64748b" font-family="monospace">${Math.round(fVal)} N</text>`;
+    if (hasRightPowerAxis) {
       const pVal = pMin + ((pMax - pMin) * i) / yTicks;
       gridSvg += `<text x="${width - padR + 8}" y="${(yy + 4).toFixed(1)}" text-anchor="start" font-size="10.5" fill="#9333ea" font-family="monospace">${Math.round(pVal)} W</text>`;
     }
   }
 
   const xStep = tMax - tMin > 4.5 ? 0.5 : 0.25;
+  const xTickBaselineY = padT + plotH + 17;
   for (let t = Math.ceil(tMin / xStep) * xStep; t <= tMax + 0.001; t += xStep) {
     const xx = xOf(t);
     gridSvg += `<line x1="${xx.toFixed(1)}" y1="${padT}" x2="${xx.toFixed(1)}" y2="${padT + plotH}" stroke="#f1f5f9" stroke-width="1"/>`;
-    gridSvg += `<text x="${xx.toFixed(1)}" y="${height - 10}" text-anchor="middle" font-size="11" fill="#64748b" font-family="monospace">${t.toFixed(2)}s</text>`;
+    gridSvg += `<text x="${xx.toFixed(1)}" y="${xTickBaselineY.toFixed(1)}" text-anchor="middle" font-size="10.8" fill="#64748b" font-family="monospace">${t.toFixed(2)}s</text>`;
   }
 
+  // Tydelige aksetitler på både X-aksen, venstre Y-akse (Kraft) og evt. højre Y-akse (Power)
+  const leftAxisCenterY = padT + plotH / 2;
+  const rightAxisCenterY = padT + plotH / 2;
+  const axisTitlesSvg = `
+    <text x="${(padL + plotW / 2).toFixed(1)}" y="${(height - 7).toFixed(1)}" text-anchor="middle" font-size="11.2" font-weight="800" fill="#334155">Tid (sekunder, s)</text>
+    <text x="15" y="${leftAxisCenterY.toFixed(1)}" text-anchor="middle" font-size="11.2" font-weight="800" fill="#0f5c8a" transform="rotate(-90 15 ${leftAxisCenterY.toFixed(1)})">Lodret kraft, Fz (N)</text>
+    ${hasRightPowerAxis ? `
+      <text x="${(width - 13).toFixed(1)}" y="${rightAxisCenterY.toFixed(1)}" text-anchor="middle" font-size="11.2" font-weight="800" fill="#7e22ce" transform="rotate(90 ${(width - 13).toFixed(1)} ${rightAxisCenterY.toFixed(1)})">Mekanisk effekt, Power (W)</text>
+    ` : ""}
+  `;
+
+  // Hjælper til læsbar Max Force-boks inde på grafen (skifter automatisk til venstre ved pladsmangel)
+  const renderMaxForceCallout = (xPf, yPf, maxValN, prefix = "Max F") => {
+    const txt = `${prefix}: ${Math.round(maxValN || 0)} N`;
+    const boxW = Math.round(txt.length * 6.3 + 12);
+    const placeLeft = xPf + 8 + boxW > width - padR - 4;
+    const bx = placeLeft ? Math.max(padL + 4, xPf - 8 - boxW) : xPf + 8;
+    const by = Math.max(padT + 4, Math.min(padT + plotH - 20, yPf - 16));
+    return `
+      <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${boxW}" height="16" rx="4" fill="#ffffff" fill-opacity="0.9" stroke="#bae6fd" stroke-width="1"/>
+      <text x="${(bx + 6).toFixed(1)}" y="${(by + 11.5).toFixed(1)}" font-size="10.3" font-weight="800" fill="#0f5c8a">${esc(txt)}</text>
+    `;
+  };
+
   let overlaysSvg = "";
+  let topMarkersSvg = "";
+
   if (kind === "imtp") {
     const x0 = xOf(mk.onsetSec ?? 0);
     const x100 = xOf(mk.t100Sec ?? 0.1);
@@ -85,12 +183,8 @@ export function renderForceCurveSvg(trial, {
       <rect x="${x100.toFixed(1)}" y="${padT}" width="${Math.max(1, x250 - x100).toFixed(1)}" height="${plotH}" fill="#fed7aa" fill-opacity="0.28"/>
       <line x1="${padL}" y1="${yBase.toFixed(1)}" x2="${width - padR}" y2="${yBase.toFixed(1)}" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 4"/>
       <line x1="${x0.toFixed(1)}" y1="${padT}" x2="${x0.toFixed(1)}" y2="${padT + plotH}" stroke="#dc2626" stroke-width="2"/>
-      <rect x="${(x0 - 28).toFixed(1)}" y="${padT - 19}" width="56" height="17" rx="4" fill="#dc2626"/>
-      <text x="${x0.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="10" font-weight="800" fill="#fff">t0 ${Number(mk.onsetSec).toFixed(2)}s</text>
       <line x1="${x100.toFixed(1)}" y1="${padT}" x2="${x100.toFixed(1)}" y2="${padT + plotH}" stroke="#d97706" stroke-width="1.5" stroke-dasharray="4 3"/>
-      <text x="${x100.toFixed(1)}" y="${padT + 13}" text-anchor="middle" font-size="10" font-weight="800" fill="#b45309">+100ms</text>
       <line x1="${x250.toFixed(1)}" y1="${padT}" x2="${x250.toFixed(1)}" y2="${padT + plotH}" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="4 3"/>
-      <text x="${x250.toFixed(1)}" y="${padT + 26}" text-anchor="middle" font-size="10" font-weight="800" fill="#9a3412">+250ms</text>
       <line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x100.toFixed(1)}" y2="${y100.toFixed(1)}" stroke="#16a34a" stroke-width="2.6"/>
       <line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x250.toFixed(1)}" y2="${y250.toFixed(1)}" stroke="#f97316" stroke-width="2.2" stroke-dasharray="5 3"/>
       <circle cx="${x0.toFixed(1)}" cy="${y0.toFixed(1)}" r="4.5" fill="#dc2626" stroke="#fff" stroke-width="1.5"/>
@@ -98,8 +192,13 @@ export function renderForceCurveSvg(trial, {
       <circle cx="${x250.toFixed(1)}" cy="${y250.toFixed(1)}" r="4.5" fill="#f97316" stroke="#fff" stroke-width="1.5"/>
       <line x1="${xPeak.toFixed(1)}" y1="${padT}" x2="${xPeak.toFixed(1)}" y2="${padT + plotH}" stroke="#0f5c8a" stroke-width="1.5" stroke-dasharray="3 3"/>
       <circle cx="${xPeak.toFixed(1)}" cy="${yPeak.toFixed(1)}" r="5.5" fill="#0f5c8a" stroke="#fff" stroke-width="2"/>
-      <text x="${Math.min(width - padR - 55, xPeak + 8).toFixed(1)}" y="${Math.max(padT + 16, yPeak - 8).toFixed(1)}" font-size="11" font-weight="800" fill="#0f1d2d">Max: ${Math.round(analysis?.metrics?.imtp_max_force_n || 0)} N</text>
+      ${renderMaxForceCallout(xPeak, yPeak, analysis?.metrics?.imtp_max_force_n, "Max")}
     `;
+    topMarkersSvg = renderCollisionFreeTopMarkers([
+      { x: x0, label: `t0 ${Number(mk.onsetSec).toFixed(2)}s`, textColor: "#ffffff", pillFill: "#dc2626", pillStroke: "#b91c1c", stroke: "#dc2626" },
+      { x: x100, label: "+100ms", textColor: "#92400e", pillFill: "#fef3c7", pillStroke: "#f59e0b", stroke: "#d97706" },
+      { x: x250, label: "+250ms", textColor: "#9a3412", pillFill: "#ffedd5", pillStroke: "#fb923c", stroke: "#ea580c" }
+    ], { minLeft: padL, maxRight: width - padR, topPlotY: padT });
   } else if (kind === "cmj") {
     const xOn = xOf(mk.onsetSec ?? 0);
     const xVm = xOf(mk.vminSec ?? 0);
@@ -118,18 +217,20 @@ export function renderForceCurveSvg(trial, {
       <line x1="${padL}" y1="${yBw.toFixed(1)}" x2="${width - padR}" y2="${yBw.toFixed(1)}" stroke="#64748b" stroke-width="1.3" stroke-dasharray="5 4"/>
       <text x="${padL + 6}" y="${(yBw - 5).toFixed(1)}" font-size="10.5" font-weight="700" fill="#475569">BW ${Math.round(mk.bwForceN || 0)} N</text>
       <line x1="${xOn.toFixed(1)}" y1="${padT}" x2="${xOn.toFixed(1)}" y2="${padT + plotH}" stroke="#ca8a04" stroke-width="1.8"/>
-      <text x="${xOn.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#854d0e">Start</text>
       <line x1="${xVm.toFixed(1)}" y1="${padT}" x2="${xVm.toFixed(1)}" y2="${padT + plotH}" stroke="#ea580c" stroke-width="1.6" stroke-dasharray="4 3"/>
-      <text x="${xVm.toFixed(1)}" y="${padT + 13}" text-anchor="middle" font-size="9.5" font-weight="800" fill="#9a3412">EccDec</text>
+      <text x="${xVm.toFixed(1)}" y="${padT + 14}" text-anchor="middle" font-size="9.3" font-weight="800" fill="#9a3412">EccDec</text>
       <line x1="${xVz.toFixed(1)}" y1="${padT}" x2="${xVz.toFixed(1)}" y2="${padT + plotH}" stroke="#0284c7" stroke-width="1.8"/>
-      <text x="${xVz.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#075985">Bund (v=0)</text>
       <line x1="${xTo.toFixed(1)}" y1="${padT}" x2="${xTo.toFixed(1)}" y2="${padT + plotH}" stroke="#16a34a" stroke-width="2"/>
-      <text x="${xTo.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Take-off</text>
       <line x1="${xLa.toFixed(1)}" y1="${padT}" x2="${xLa.toFixed(1)}" y2="${padT + plotH}" stroke="#15803d" stroke-width="1.8" stroke-dasharray="4 3"/>
-      <text x="${xLa.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Landing</text>
       <circle cx="${xPf.toFixed(1)}" cy="${yPf.toFixed(1)}" r="5" fill="#0f5c8a" stroke="#fff" stroke-width="1.8"/>
-      <text x="${(xPf + 6).toFixed(1)}" y="${Math.max(padT + 15, yPf - 6).toFixed(1)}" font-size="10.5" font-weight="800" fill="#0f5c8a">Max F: ${Math.round(analysis?.metrics?.cmj_fp_max_force_n || analysis?.metrics?.abalakov_fp_max_force_n || 0)} N</text>
+      ${renderMaxForceCallout(xPf, yPf, analysis?.metrics?.cmj_fp_max_force_n || analysis?.metrics?.abalakov_fp_max_force_n)}
     `;
+    topMarkersSvg = renderCollisionFreeTopMarkers([
+      { x: xOn, label: "Start", textColor: "#854d0e", pillFill: "#fef9c3", pillStroke: "#eab308", stroke: "#ca8a04" },
+      { x: xVz, label: "Bund (v=0)", textColor: "#075985", pillFill: "#e0f2fe", pillStroke: "#38bdf8", stroke: "#0284c7" },
+      { x: xTo, label: "Take-off", textColor: "#166534", pillFill: "#dcfce7", pillStroke: "#4ade80", stroke: "#16a34a" },
+      { x: xLa, label: "Landing", textColor: "#166534", pillFill: "#f0fdf4", pillStroke: "#86efac", stroke: "#15803d" }
+    ], { minLeft: padL, maxRight: width - padR, topPlotY: padT });
   } else if (kind === "sj") {
     const xOn = xOf(mk.onsetSec ?? 0);
     const xTo = xOf(mk.takeoffSec ?? 0);
@@ -144,14 +245,16 @@ export function renderForceCurveSvg(trial, {
       <line x1="${padL}" y1="${yBw.toFixed(1)}" x2="${width - padR}" y2="${yBw.toFixed(1)}" stroke="#64748b" stroke-width="1.3" stroke-dasharray="5 4"/>
       <text x="${padL + 6}" y="${(yBw - 5).toFixed(1)}" font-size="10.5" font-weight="700" fill="#475569">BW ${Math.round(mk.bwForceN || 0)} N</text>
       <line x1="${xOn.toFixed(1)}" y1="${padT}" x2="${xOn.toFixed(1)}" y2="${padT + plotH}" stroke="#0284c7" stroke-width="2"/>
-      <text x="${xOn.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#075985">Afsæt start</text>
       <line x1="${xTo.toFixed(1)}" y1="${padT}" x2="${xTo.toFixed(1)}" y2="${padT + plotH}" stroke="#16a34a" stroke-width="2"/>
-      <text x="${xTo.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Take-off</text>
       <line x1="${xLa.toFixed(1)}" y1="${padT}" x2="${xLa.toFixed(1)}" y2="${padT + plotH}" stroke="#15803d" stroke-width="1.8" stroke-dasharray="4 3"/>
-      <text x="${xLa.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Landing</text>
       <circle cx="${xPf.toFixed(1)}" cy="${yPf.toFixed(1)}" r="5" fill="#0f5c8a" stroke="#fff" stroke-width="1.8"/>
-      <text x="${(xPf + 6).toFixed(1)}" y="${Math.max(padT + 15, yPf - 6).toFixed(1)}" font-size="10.5" font-weight="800" fill="#0f5c8a">Max F: ${Math.round(analysis?.metrics?.sj_fp_max_force_n || 0)} N</text>
+      ${renderMaxForceCallout(xPf, yPf, analysis?.metrics?.sj_fp_max_force_n)}
     `;
+    topMarkersSvg = renderCollisionFreeTopMarkers([
+      { x: xOn, label: "Afsæt start", textColor: "#075985", pillFill: "#e0f2fe", pillStroke: "#38bdf8", stroke: "#0284c7" },
+      { x: xTo, label: "Take-off", textColor: "#166534", pillFill: "#dcfce7", pillStroke: "#4ade80", stroke: "#16a34a" },
+      { x: xLa, label: "Landing", textColor: "#166534", pillFill: "#f0fdf4", pillStroke: "#86efac", stroke: "#15803d" }
+    ], { minLeft: padL, maxRight: width - padR, topPlotY: padT });
   } else if (kind === "dj") {
     const xIc = xOf(mk.icSec ?? 0);
     const xVz = xOf(mk.vzeroSec ?? 0);
@@ -164,21 +267,23 @@ export function renderForceCurveSvg(trial, {
       <rect x="${xIc.toFixed(1)}" y="${padT}" width="${Math.max(0, xTo - xIc).toFixed(1)}" height="${plotH}" fill="#bae6fd" fill-opacity="0.38"/>
       <rect x="${xTo.toFixed(1)}" y="${padT}" width="${Math.max(0, xLa - xTo).toFixed(1)}" height="${plotH}" fill="#bbf7d0" fill-opacity="0.34"/>
       <line x1="${xIc.toFixed(1)}" y1="${padT}" x2="${xIc.toFixed(1)}" y2="${padT + plotH}" stroke="#0284c7" stroke-width="2"/>
-      <text x="${xIc.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#075985">Kontakt</text>
       <line x1="${xVz.toFixed(1)}" y1="${padT}" x2="${xVz.toFixed(1)}" y2="${padT + plotH}" stroke="#6366f1" stroke-width="1.4" stroke-dasharray="3 3"/>
       <line x1="${xTo.toFixed(1)}" y1="${padT}" x2="${xTo.toFixed(1)}" y2="${padT + plotH}" stroke="#16a34a" stroke-width="2"/>
-      <text x="${xTo.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Afsæt</text>
       <line x1="${xLa.toFixed(1)}" y1="${padT}" x2="${xLa.toFixed(1)}" y2="${padT + plotH}" stroke="#15803d" stroke-width="1.8" stroke-dasharray="4 3"/>
-      <text x="${xLa.toFixed(1)}" y="${padT - 7}" text-anchor="middle" font-size="9.8" font-weight="800" fill="#166534">Landing</text>
       <circle cx="${xPf.toFixed(1)}" cy="${yPf.toFixed(1)}" r="5" fill="#0f5c8a" stroke="#fff" stroke-width="1.8"/>
-      <text x="${(xPf + 7).toFixed(1)}" y="${Math.max(padT + 15, yPf - 5).toFixed(1)}" font-size="10.5" font-weight="800" fill="#0f5c8a">Max F: ${Math.round(analysis?.metrics?.dj_max_force_n || 0)} N</text>
+      ${renderMaxForceCallout(xPf, yPf, analysis?.metrics?.dj_max_force_n)}
     `;
+    topMarkersSvg = renderCollisionFreeTopMarkers([
+      { x: xIc, label: "Kontakt", textColor: "#075985", pillFill: "#e0f2fe", pillStroke: "#38bdf8", stroke: "#0284c7" },
+      { x: xTo, label: "Take-off", textColor: "#166534", pillFill: "#dcfce7", pillStroke: "#4ade80", stroke: "#16a34a" },
+      { x: xLa, label: "Landing", textColor: "#166534", pillFill: "#f0fdf4", pillStroke: "#86efac", stroke: "#15803d" }
+    ], { minLeft: padL, maxRight: width - padR, topPlotY: padT });
   }
 
   const fPoints = series.map((pt) => `${xOf(pt.t).toFixed(1)},${yOfF(pt.fz + offsetN).toFixed(1)}`).join(" ");
   let pwrSvg = "";
-  if (showPowerOverlay && kind !== "imtp") {
-    const pPoints = series.map((pt) => `${xOf(pt.t).toFixed(1)},${yOfP(pt.pwr).toFixed(1)}`).join(" ");
+  if (hasRightPowerAxis) {
+    const pPoints = series.map((pt, idx) => `${xOf(pt.t).toFixed(1)},${yOfP(calPwr ? calPwr[idx] : pt.pwr).toFixed(1)}`).join(" ");
     pwrSvg = `<polyline fill="none" stroke="#9333ea" stroke-width="1.6" stroke-opacity="0.78" stroke-dasharray="3 2" points="${pPoints}"/>`;
     if (mk.peakPosPowerSec) {
       pwrSvg += `<circle cx="${xOf(mk.peakPosPowerSec).toFixed(1)}" cy="${yOfP(mk.peakPosPowerW || 0).toFixed(1)}" r="4.2" fill="#9333ea" stroke="#fff" stroke-width="1.4"/>`;
@@ -189,9 +294,11 @@ export function renderForceCurveSvg(trial, {
     <svg class="svg-chart force-interactive-svg" viewBox="0 0 ${width} ${height}" data-tmin="${tMin}" data-tmax="${tMax}" data-padl="${padL}" data-plotw="${plotW}" data-width="${width}">
       <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
       ${gridSvg}
+      ${axisTitlesSvg}
       ${overlaysSvg}
       ${pwrSvg}
       <polyline fill="none" stroke="#0f5c8a" stroke-width="2.35" stroke-linejoin="round" points="${fPoints}"/>
+      ${topMarkersSvg}
     </svg>
   `;
 }
@@ -440,6 +547,7 @@ export function renderTeamTrajectorySvg(roundsSeries, {
     `;
   }).join("");
 
+  const yAxisLbl = `${metricLabel || "Værdi"}${unit ? ` (${unit})` : ""}`;
   return `
     <svg class="svg-chart" viewBox="0 0 ${width} ${height}">
       <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="#ffffff" stroke="#cbd5e1" rx="4"/>
@@ -448,6 +556,7 @@ export function renderTeamTrajectorySvg(roundsSeries, {
       ${spaghettiSvg}
       ${meanPoly}
       ${meanNodes}
+      <text x="14" y="${(padT + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="10.8" font-weight="800" fill="#334155" transform="rotate(-90 14 ${(padT + plotH / 2).toFixed(1)})">${esc(yAxisLbl)}</text>
     </svg>
   `;
 }

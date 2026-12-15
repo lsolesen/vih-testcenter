@@ -2,13 +2,14 @@
 // 1. Hold- & Disciplin-sammenligning (Test A vs. Test B, Gennemsnit ± SD, Median, Parret Fremgang & Effektstørrelse Cohen's d, Spaghetti-udviklingskurve, Absolut & Relativt Podium + Komplet Sammenlignings-Matrix med CSV/Excel-eksport!)
 // 2. Tværgående Ranglister & Interaktivt Scatterplot (med disciplin- og holdfilter!)
 // 3. "🔬 Udstyr" (Udstyr, Tester-overblik & Outlier-kvalitetstjek)
-import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=51";
+import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, normalizeNestedTagPath, tagMatchesFilterOrScope, buildHierarchicalTagOptions, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=69";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
 import {
   renderScatterPlotSvg,
   renderTeamTrajectorySvg,
   renderTeamImprovementBarsSvg,
   renderDistributionBellSvg
-} from "../charts-svg.js?v=51";
+} from "../charts-svg.js?v=69";
 
 let labMode = "cross"; // 'cross' | 'qc'
 let crossSubTab = "team_compare"; // 'team_compare' | 'leaderboards_scatter'
@@ -277,7 +278,8 @@ export function renderLabAnalyticsView({
     ? teamsMatchingTop.map((tm) => tm.tag).filter(Boolean)
     : (state.labSettings?.knownGroups || []);
 
-  if (filterTag && (filterDisciplineId || filterTeamCategory) && !knownGroups.includes(filterTag)) {
+  const labHierTagOpts = buildHierarchicalTagOptions(knownGroups);
+  if (filterTag && (filterDisciplineId || filterTeamCategory) && !labHierTagOpts.some((o) => o.low === normalizeNestedTagPath(filterTag).toLowerCase())) {
     filterTag = "";
   }
   const allowedTeamTagsLow = filterTeamCategory
@@ -299,7 +301,7 @@ export function renderLabAnalyticsView({
     }
     const athDiscId = resolveAthleteDisciplineId(ath, teams);
     if (filterDisciplineId && athDiscId !== filterDisciplineId) continue;
-    if (filterTag && !(ath.profile?.tags || []).includes(filterTag)) continue;
+    if (filterTag && !(ath.profile?.tags || []).some((tg) => tagMatchesFilterOrScope(tg, filterTag))) continue;
     if (filterCategory && (ath.profile?.category || "") !== filterCategory) continue;
     if (filterSex && ath.profile?.sex !== filterSex) continue;
     if (filterSearch && !`${ath.profile?.name} ${ath.profile?.groupTag}`.toLowerCase().includes(filterSearch.toLowerCase())) continue;
@@ -781,8 +783,8 @@ export function renderLabAnalyticsView({
       if (filterCategory && (a.profile?.category || "") !== filterCategory) return false;
       return true;
     });
-    const membersA = poolAllForCohorts.filter((a) => (a.profile?.tags || []).includes(cmpTeamATag));
-    const membersB = poolAllForCohorts.filter((a) => (a.profile?.tags || []).includes(cmpTeamBTag));
+    const membersA = poolAllForCohorts.filter((a) => (a.profile?.tags || []).some((tg) => tagMatchesFilterOrScope(tg, cmpTeamATag)));
+    const membersB = poolAllForCohorts.filter((a) => (a.profile?.tags || []).some((tg) => tagMatchesFilterOrScope(tg, cmpTeamBTag)));
 
     for (const f of allFields) {
       const valsA = membersA.map((a) => pickCohortValueForAthlete(a, f)).filter((v) => v !== null);
@@ -922,10 +924,11 @@ export function renderLabAnalyticsView({
             ${disciplines.map((d) => `<option value="${esc(d.id)}" ${filterDisciplineId === d.id ? "selected" : ""}>${esc(d.emoji || "")} ${esc(d.name)}</option>`).join("")}
           </select>
 
-          <select id="labTagSel" class="select-input hub-sel-sm" style="font-weight:700;">
-            <option value="">🏟️ Alle hold / årgange</option>
-            ${knownGroups.map((g) => `<option value="${esc(g)}" ${filterTag === g ? "selected" : ""}>${esc(g)}</option>`).join("")}
-          </select>
+          ${renderTagPickerHtml({
+            id: "labTagSel",
+            value: filterTag,
+            allLabel: "🏟️ Alle hold / årgange"
+          })}
 
           <select id="labCatSel" class="select-input hub-sel-sm">
             <option value="">🎓 Alle kategorier</option>
@@ -1659,14 +1662,21 @@ export function renderLabAnalyticsView({
     resetRenderCaps();
     rerenderSelf();
   };
-  container.querySelector("#labTagSel").onchange = (e) => {
-    filterTag = e.target.value;
-    cmpRoundAKey = "";
-    cmpRoundBKey = "";
-    matrixVisibleModIds = null;
-    resetRenderCaps();
-    rerenderSelf();
-  };
+  wireTagPicker({
+    container,
+    id: "labTagSel",
+    tags: knownGroups,
+    value: filterTag,
+    allLabel: "🏟️ Alle hold / årgange",
+    onChange: (nextVal) => {
+      filterTag = nextVal;
+      cmpRoundAKey = "";
+      cmpRoundBKey = "";
+      matrixVisibleModIds = null;
+      resetRenderCaps();
+      rerenderSelf();
+    }
+  });
   container.querySelector("#labCatSel").onchange = (e) => { filterCategory = e.target.value; cmpRoundAKey = ""; cmpRoundBKey = ""; resetRenderCaps(); rerenderSelf(); };
   container.querySelector("#labSexSel").onchange = (e) => { filterSex = e.target.value; resetRenderCaps(); rerenderSelf(); };
   container.querySelector("#labSearchInp").oninput = (e) => { filterSearch = e.target.value; resetRenderCaps(); rerenderSelf(); };

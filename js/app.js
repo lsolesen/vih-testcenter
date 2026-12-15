@@ -33,8 +33,8 @@ import {
   upsertPlannedRoundOnTeam,
   syncTeamPlannedRoundsForAllTags,
   uid
-} from "./storage.js?v=51";
-import { installGlobalFocusGuard } from "./focus-guard.js?v=51";
+} from "./storage.js?v=69";
+import { installGlobalFocusGuard } from "./focus-guard.js?v=69";
 import {
   loadCloudConfig,
   saveCloudConfig,
@@ -55,24 +55,24 @@ import {
   unmarkAthleteDeleted,
   signInWithGoogle,
   signOutFromGoogle
-} from "./cloud-sync.js?v=51";
+} from "./cloud-sync.js?v=69";
 import {
   isIpadHelperMode,
   initIpadHelperMode,
   openHostIpadQrModal,
   cleanupExpiredLiveCaptures,
   buildFirestoreSecurityRulesSnippet
-} from "./ipad-helper.js?v=51";
+} from "./ipad-helper.js?v=69";
 
-import { renderDataView } from "./views/data-view.js?v=51";
-import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=51";
-import { renderProfileView } from "./views/profile-view.js?v=51";
-import { renderOverviewReportView } from "./views/overview-report-view.js?v=51";
-import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=51";
-import { mergeAthletesInState } from "./ezejump-importer.js?v=51";
-import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=51";
-import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=51";
-import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=51";
+import { renderDataView } from "./views/data-view.js?v=69";
+import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=69";
+import { renderProfileView } from "./views/profile-view.js?v=69";
+import { renderOverviewReportView } from "./views/overview-report-view.js?v=69";
+import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=69";
+import { mergeAthletesInState } from "./ezejump-importer.js?v=69";
+import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=69";
+import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=69";
+import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=69";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1500,7 +1500,7 @@ async function bootCloud() {
   cleanupExpiredLiveCaptures();
 }
 
-const CURRENT_APP_VERSION = "v51";
+const CURRENT_APP_VERSION = "v69";
 
 function showTemporaryAppToast(htmlMsg, { bg = "#0f1d2d", border = "#22c55e", durationMs = 5200 } = {}) {
   const existing = document.getElementById("appConfirmToast");
@@ -1641,7 +1641,7 @@ function registerPwaServiceWorker() {
   }
 
   if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-  navigator.serviceWorker.register("./sw.js?v=51", { updateViaCache: "none" }).then((reg) => {
+  navigator.serviceWorker.register("./sw.js?v=69", { updateViaCache: "none" }).then((reg) => {
     reg.update().catch(() => {});
     const showUpdateToast = () => {
       if (document.getElementById("pwaUpdateToast")) return;

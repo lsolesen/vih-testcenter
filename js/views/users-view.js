@@ -2,8 +2,9 @@
 // - Filter på Hold, Kategori (fx Højskoleelev / Efterskoleelev), Køn & Søg
 // - Rigtige Hold/Tag-chips med × og "+ Hold ▾" popover-vælger (aldrig afskårne tekstbokse!)
 // - Fungerende "← Tilbage til Hold"-knap + genvej til at importere deltagere på holdet
-import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=51";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
+import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, normalizeNestedTagPath, getNestedTagAncestors, tagMatchesFilterOrScope, buildHierarchicalTagOptions, previewRenameTagAcrossWorkspace, renameTagAcrossWorkspace, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=69";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
 
 let showArchivedMode = false;
 let userSearch = "";
@@ -13,9 +14,12 @@ let userCategoryFilter = "";
 let userSexFilter = "";
 let openDropdownAthId = null;
 let openTagPopoverAthId = null;
-let pendingBulkSex = null;
 let openedFromTeamsHub = false;
 let userRenderLimit = 120;
+let showQuickTagRenameBox = false;
+let quickRenameFromVal = "";
+let quickRenameToVal = "";
+let quickRenameNotice = "";
 
 let outsideUsersClickBound = false;
 
@@ -27,7 +31,6 @@ export function setUsersViewTeamFilter(teamTag, fromTeams = false) {
   userSexFilter = "";
   userGroupFilter = String(teamTag || "").trim();
   openedFromTeamsHub = Boolean(fromTeams);
-  pendingBulkSex = null;
   openDropdownAthId = null;
   openTagPopoverAthId = null;
   userRenderLimit = 120;
@@ -94,34 +97,38 @@ export function renderUsersView({
     ...teamsForDropdown.map((tm) => (tm.tag || tm.name || "").trim()),
     ...(!userTeamCategoryFilter ? (state.labSettings?.knownGroups || []).map((g) => String(g || "").trim()) : [])
   ])).filter(Boolean);
-  if (userGroupFilter && userTeamCategoryFilter && !allTeamAndGroupTags.some((g) => g.toLowerCase() === userGroupFilter.toLowerCase())) {
+  const hierarchicalTagOpts = buildHierarchicalTagOptions(allTeamAndGroupTags);
+  if (userGroupFilter && userTeamCategoryFilter && !hierarchicalTagOpts.some((o) => o.low === normalizeNestedTagPath(userGroupFilter).toLowerCase())) {
     userGroupFilter = "";
   }
-
-  // If userGroupFilter matches a known tag case-insensitively, normalize it so <select> highlights properly
   if (userGroupFilter) {
-    const matchCanonical = allTeamAndGroupTags.find((g) => g.toLowerCase() === userGroupFilter.toLowerCase());
-    if (matchCanonical) userGroupFilter = matchCanonical;
+    const matchCanonical = hierarchicalTagOpts.find((o) => o.low === normalizeNestedTagPath(userGroupFilter).toLowerCase());
+    if (matchCanonical) userGroupFilter = matchCanonical.value;
   }
 
   const categories = (state.labSettings?.knownCategories || DEFAULT_CATEGORIES).filter(
     (c) => state.labSettings?.showExamples !== false || c !== "Eksempel"
   );
 
-  const allowedTagsSetForTeamCat = userTeamCategoryFilter
-    ? new Set(teamsForDropdown.map((tm) => (tm.tag || tm.name || "").trim().toLowerCase()).filter(Boolean))
+  const allowedTagsForTeamCat = userTeamCategoryFilter
+    ? teamsForDropdown.map((tm) => (tm.tag || tm.name || "").trim()).filter(Boolean)
     : null;
+
+  const parsedTagsByAthId = new Map();
+  const getCachedAthTags = (a) => {
+    const k = String(a.id || "");
+    if (!parsedTagsByAthId.has(k)) parsedTagsByAthId.set(k, parseAthleteTags(a.profile));
+    return parsedTagsByAthId.get(k);
+  };
 
   const filtered = allAthletes.filter((a) => {
     if (Boolean(a.profile?.archived) !== showArchivedMode) return false;
-    if (allowedTagsSetForTeamCat) {
-      const aTagsLow = (a.profile?.tags || []).map((t) => String(t).toLowerCase());
-      if (!aTagsLow.some((t) => allowedTagsSetForTeamCat.has(t))) return false;
+    const aTags = getCachedAthTags(a);
+    if (allowedTagsForTeamCat) {
+      if (!aTags.some((t) => allowedTagsForTeamCat.some((reqT) => tagMatchesFilterOrScope(t, reqT)))) return false;
     }
     if (userGroupFilter) {
-      const gf = userGroupFilter.toLowerCase();
-      const hasTag = (a.profile?.tags || []).some((t) => String(t).toLowerCase() === gf);
-      if (!hasTag) return false;
+      if (!aTags.some((t) => tagMatchesFilterOrScope(t, userGroupFilter))) return false;
     }
     if (userCategoryFilter) {
       if (userCategoryFilter === "__none__") {
@@ -175,10 +182,11 @@ export function renderUsersView({
             <option value="__none__" ${userTeamCategoryFilter === "__none__" ? "selected" : ""}>Uden holdkategori</option>
           </select>
 
-          <select id="uvGroupSel" class="select-input hub-sel-sm" style="${userGroupFilter ? "font-weight:800;border-color:#0284c7;background:#f0f9ff;" : ""}">
-            <option value="">🏟️ Alle hold / tags</option>
-            ${allTeamAndGroupTags.map((g) => `<option value="${esc(g)}" ${userGroupFilter === g ? "selected" : ""}>${esc(g)}</option>`).join("")}
-          </select>
+          ${renderTagPickerHtml({
+            id: "uvGroupSel",
+            value: userGroupFilter,
+            allLabel: "🏟️ Alle hold / tags"
+          })}
 
           <select id="uvCatFilterSel" class="select-input hub-sel-sm" style="${userCategoryFilter ? "font-weight:800;border-color:#0284c7;background:#f0f9ff;" : ""}">
             <option value="">🎓 Alle kategorier</option>
@@ -192,34 +200,60 @@ export function renderUsersView({
             <option value="Kvinde" ${userSexFilter === "Kvinde" ? "selected" : ""}>♀ Kvinder</option>
           </select>
 
-          ${filtered.length > 0 ? `
-            <div class="bulk-sex-bar">
-              ${pendingBulkSex ? `
-                <span style="font-size:11.5px;font-weight:800;color:#0f1d2d;">Sæt alle ${filtered.length} viste til ${pendingBulkSex === "Mand" ? "♂ Mand" : "♀ Kvinde"}?</span>
-                <button type="button" id="uvConfirmBulkSexBtn" class="btn btn-primary btn-xs">Ja</button>
-                <button type="button" id="uvCancelBulkSexBtn" class="btn btn-ghost btn-xs">Nej</button>
-              ` : `
-                <span style="font-size:11px;font-weight:700;color:#64748b;">Sæt viste (${filtered.length}):</span>
-                <button type="button" class="sex-toggle-pill is-male" id="uvBulkSetMaleBtn" title="Sæt køn til Mand på alle ${filtered.length} viste udøvere">♂ M</button>
-                <button type="button" class="sex-toggle-pill is-female" id="uvBulkSetFemaleBtn" title="Sæt køn til Kvinde på alle ${filtered.length} viste udøvere">♀ K</button>
-              `}
-            </div>
-          ` : ""}
-
           <label class="hub-arch-chk" title="Skjul eksempeludøvere i hele appen (Udøvere, Hold &amp; Analyse)">
             <input type="checkbox" id="uvHideExamplesChk" ${state.labSettings?.showExamples === false ? "checked" : ""} />
             <span>Skjul eksempler</span>
           </label>
 
           <div class="hub-filter-right">
-            ${matchedTeamObj ? `
-              <button type="button" id="uvImportToFilteredTeamBtn" class="btn btn-primary btn-xs" title="Importér nye personer ind på ${esc(matchedTeamObj.name)}">
-                👥+ Importér personer til holdet
-              </button>
-            ` : ""}
+            <button type="button" id="uvToggleTagRenameBtn" class="btn ${showQuickTagRenameBox ? "btn-primary" : "btn-secondary"} btn-xs" title="Omdøb eller strukturer nested tags (/, : eller ::) med forhåndsvisning">
+              🏷️ Omdøb tag
+            </button>
+
             <button type="button" id="uvCloseBtn" class="btn btn-ghost btn-xs hub-close-x">✕</button>
           </div>
         </div>
+        ${quickRenameNotice ? `
+          <div class="lac-baseline-notice info mt-8" style="padding:6px 10px;font-size:12px;">
+            <span>${esc(quickRenameNotice)}</span>
+          </div>
+        ` : ""}
+        ${showQuickTagRenameBox ? `
+          <div class="mt-8" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:9px;padding:10px 12px;">
+            <div class="flex-between mb-6" style="gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12.5px;color:#0f1d2d;">🏷️ Omdøb tag / opret nested struktur</strong>
+              <span class="help-text" style="font-size:11px;">Standard er <code>/</code> (<code>:</code> og <code>::</code> normaliseres til <code>/</code>; årgange som <code>25/26</code> og <code>19/20</code> beskyttes automatisk).</span>
+            </div>
+            <div class="flex-between" style="gap:8px;flex-wrap:wrap;">
+              <input
+                id="uvRenameFromInp"
+                list="uvAllTagsDatalist"
+                type="text"
+                class="compact-input"
+                style="flex:1 1 200px;min-width:180px;"
+                value="${esc(quickRenameFromVal || userGroupFilter || "")}"
+                placeholder="Nuværende tag (f.eks. VIES Fodbold 17-18)"
+              />
+              <span style="font-weight:800;color:#64748b;">→</span>
+              <input
+                id="uvRenameToInp"
+                type="text"
+                class="compact-input"
+                style="flex:1 1 220px;min-width:200px;"
+                value="${esc(quickRenameToVal)}"
+                placeholder="Nyt tag (f.eks. VIES Fodbold/17-18)"
+              />
+              <div class="btn-group">
+                <button type="button" id="uvExecTagRenameBtn" class="btn btn-primary btn-xs">✓ Omdøb overalt</button>
+                <button type="button" id="uvCancelTagRenameBtn" class="btn btn-ghost btn-xs">Luk</button>
+              </div>
+            </div>
+            <div id="uvRenamePreviewLine" class="help-text mt-6" style="font-size:11.5px;font-weight:700;color:#0f5c8a;"></div>
+            <datalist id="uvAllTagsDatalist">
+              ${hierarchicalTagOpts.map((o) => `<option value="${esc(o.value)}"></option>`).join("")}
+            </datalist>
+          </div>
+        ` : ""}
       </div>
     </div>
 
@@ -231,7 +265,7 @@ export function renderUsersView({
         const isFemale = ath.profile?.sex === "Kvinde";
         const ezeIds = ath.profile?.externalIds?.ezejump || [];
         const spdIds = ath.profile?.externalIds?.speedlight || [];
-        const athTags = parseAthleteTags(ath.profile);
+        const athTags = getCachedAthTags(ath);
 
         return `
           <div class="user-list-item user-list-item-slim ${ath.id === state.activeAthleteId ? "active-user" : ""} ${ath.profile?.archived ? "is-archived-row" : ""}">
@@ -272,20 +306,35 @@ export function renderUsersView({
 
                 ${isTagPopOpen ? `
                   <div class="user-tag-popover">
-                    <div style="font-size:10.5px;font-weight:800;color:#64748b;text-transform:uppercase;padding:2px 6px 4px;">Tilknyt hold / tags:</div>
-                    <div class="user-tag-pop-list">
-                      ${allTeamAndGroupTags.length ? allTeamAndGroupTags.map((gName) => {
-                        const hasIt = athTags.some((t) => t.toLowerCase() === gName.toLowerCase());
-                        return `
-                          <button type="button" class="user-tag-pop-opt ${hasIt ? "is-selected" : ""}" data-togtagath="${esc(ath.id)}" data-tagval="${esc(gName)}">
-                            <span>🏟️ ${esc(gName)}</span>
-                            <span>${hasIt ? "✓" : "+"}</span>
-                          </button>
-                        `;
-                      }).join("") : `<div class="help-text" style="padding:4px 6px;">Ingen hold oprettet endnu.</div>`}
+                    <div style="font-size:10.5px;font-weight:800;color:#64748b;text-transform:uppercase;padding:2px 6px 4px;">Tilknyt hold / nested tags:</div>
+                    <div style="padding:2px 4px 5px;">
+                      <input type="search" class="compact-input user-tag-pop-search-inp" data-tagpopsearch="${esc(ath.id)}" style="width:100%;height:26px;font-size:11.5px;" placeholder="Søg tag / hold..." autocomplete="off" />
+                    </div>
+                    <div class="user-tag-pop-list" data-tagpoplist="${esc(ath.id)}">
+                      ${hierarchicalTagOpts.length ? (() => {
+                        const nestedRoots = new Set(
+                          hierarchicalTagOpts.filter((o) => o.isParent || o.depth > 0).map((o) => (o.segs?.[0] || "").toLowerCase())
+                        );
+                        const orderedOpts = [
+                          ...hierarchicalTagOpts.filter((o) => nestedRoots.has((o.segs?.[0] || "").toLowerCase())),
+                          ...hierarchicalTagOpts.filter((o) => !nestedRoots.has((o.segs?.[0] || "").toLowerCase()))
+                        ];
+                        return orderedOpts.map((o) => {
+                          const hasIt = athTags.some((t) => t.toLowerCase() === o.low);
+                          const indentPx = o.depth > 0 ? Math.min(3, o.depth) * 12 : 0;
+                          const prefix = o.depth > 0 ? "↳ " : (o.isParent ? "📁 " : "🏟️ ");
+                          const lbl = o.depth > 0 ? o.shortLabel : o.value;
+                          return `
+                            <button type="button" class="user-tag-pop-opt ${hasIt ? "is-selected" : ""}" data-togtagath="${esc(ath.id)}" data-tagval="${esc(o.value)}" data-taglow="${esc(o.low)}" style="padding-left:${6 + indentPx}px;${o.isParent ? "font-weight:800;background:#f8fafc;" : ""}" title="${esc(o.value)}">
+                              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${prefix}${esc(lbl)}</span>
+                              <span>${hasIt ? "✓" : "+"}</span>
+                            </button>
+                          `;
+                        }).join("");
+                      })() : `<div class="help-text" style="padding:4px 6px;">Ingen hold oprettet endnu.</div>`}
                     </div>
                     <div style="border-top:1px dashed #cbd5e1;margin-top:5px;padding-top:6px;display:flex;gap:5px;">
-                      <input type="text" class="compact-input new-custom-tag-inp" data-newtaginp="${esc(ath.id)}" style="flex:1;height:27px;font-size:11.5px;" placeholder="+ Nyt tag / hold..." autocomplete="off" />
+                      <input type="text" class="compact-input new-custom-tag-inp" data-newtaginp="${esc(ath.id)}" style="flex:1;height:27px;font-size:11.5px;" placeholder="+ Nyt tag (f.eks. VIES Fodbold/25/26)" autocomplete="off" />
                       <button type="button" class="btn btn-primary btn-xs save-custom-tag-btn" data-athid="${esc(ath.id)}">Tilføj</button>
                     </div>
                   </div>
@@ -345,9 +394,9 @@ export function renderUsersView({
     </div>
   `;
 
-  container.querySelector("#uvActiveTabBtn").onclick = () => { showArchivedMode = false; pendingBulkSex = null; rerenderSelf(); };
-  container.querySelector("#uvArchTabBtn").onclick = () => { showArchivedMode = true; pendingBulkSex = null; rerenderSelf(); };
-  container.querySelector("#uvSearchInp").oninput = (e) => { userSearch = e.target.value; userRenderLimit = 120; pendingBulkSex = null; rerenderSelf(); };
+  container.querySelector("#uvActiveTabBtn").onclick = () => { showArchivedMode = false;rerenderSelf(); };
+  container.querySelector("#uvArchTabBtn").onclick = () => { showArchivedMode = true;rerenderSelf(); };
+  container.querySelector("#uvSearchInp").oninput = (e) => { userSearch = e.target.value; userRenderLimit = 120;rerenderSelf(); };
   const moreBtn = container.querySelector("#uvShowMoreUsersBtn");
   if (moreBtn) moreBtn.onclick = () => { userRenderLimit += 150; rerenderSelf(); };
   const allBtn = container.querySelector("#uvShowAllUsersBtn");
@@ -362,10 +411,7 @@ export function renderUsersView({
     };
   }
 
-  const impTeamBtn = container.querySelector("#uvImportToFilteredTeamBtn");
-  if (impTeamBtn && matchedTeamObj) {
-    impTeamBtn.onclick = () => onJumpToTeamRosterImport && onJumpToTeamRosterImport(matchedTeamObj.id);
-  }
+
   const empImpBtn = container.querySelector("#uvEmptyImportTeamBtn");
   if (empImpBtn && matchedTeamObj) {
     empImpBtn.onclick = () => onJumpToTeamRosterImport && onJumpToTeamRosterImport(matchedTeamObj.id);
@@ -375,22 +421,95 @@ export function renderUsersView({
   if (uvTcSel) {
     uvTcSel.onchange = (e) => {
       userTeamCategoryFilter = e.target.value;
-      pendingBulkSex = null;
       rerenderSelf();
     };
   }
-  container.querySelector("#uvGroupSel").onchange = (e) => {
-    userGroupFilter = e.target.value;
-    if (!userGroupFilter) openedFromTeamsHub = false;
-    pendingBulkSex = null;
-    rerenderSelf();
+  wireTagPicker({
+    container,
+    id: "uvGroupSel",
+    tags: allTeamAndGroupTags,
+    value: userGroupFilter,
+    allLabel: "🏟️ Alle hold / tags",
+    onChange: (nextVal) => {
+      userGroupFilter = nextVal;
+      if (!userGroupFilter) openedFromTeamsHub = false;
+      userRenderLimit = 120;
+      rerenderSelf();
+    }
+  });
+
+  const togRenameBtn = container.querySelector("#uvToggleTagRenameBtn");
+  if (togRenameBtn) {
+    togRenameBtn.onclick = () => {
+      showQuickTagRenameBox = !showQuickTagRenameBox;
+      if (showQuickTagRenameBox && !quickRenameFromVal && userGroupFilter) {
+        quickRenameFromVal = userGroupFilter;
+      }
+      rerenderSelf();
+    };
+  }
+  const cancelRenameBtn = container.querySelector("#uvCancelTagRenameBtn");
+  if (cancelRenameBtn) {
+    cancelRenameBtn.onclick = () => {
+      showQuickTagRenameBox = false;
+      rerenderSelf();
+    };
+  }
+  const updateUvRenamePreview = () => {
+    const prevEl = container.querySelector("#uvRenamePreviewLine");
+    if (!prevEl) return;
+    const fromV = (container.querySelector("#uvRenameFromInp")?.value ?? quickRenameFromVal).trim();
+    const toV = (container.querySelector("#uvRenameToInp")?.value ?? quickRenameToVal).trim();
+    if (!fromV || !toV) {
+      prevEl.textContent = "Indtast nuværende og nyt tag for at se hvor mange udøvere og hold der opdateres.";
+      return;
+    }
+    const p = previewRenameTagAcrossWorkspace(state, fromV, toV, { cascadeChildren: true });
+    if (!p.ok) {
+      prevEl.textContent = "";
+      return;
+    }
+    prevEl.textContent = `Forhåndsvisning: "${p.fromTag}" → "${p.toTag}" opdaterer ${p.athletesCount} udøver${p.athletesCount === 1 ? "" : "e"} og ${p.teamsCount} hold.`;
   };
+  const renFromInp = container.querySelector("#uvRenameFromInp");
+  if (renFromInp) {
+    renFromInp.oninput = (e) => { quickRenameFromVal = e.target.value; updateUvRenamePreview(); };
+  }
+  const renToInp = container.querySelector("#uvRenameToInp");
+  if (renToInp) {
+    renToInp.oninput = (e) => { quickRenameToVal = e.target.value; updateUvRenamePreview(); };
+  }
+  if (showQuickTagRenameBox) updateUvRenamePreview();
+
+  const execRenameBtn = container.querySelector("#uvExecTagRenameBtn");
+  if (execRenameBtn) {
+    execRenameBtn.onclick = () => {
+      const fromV = (container.querySelector("#uvRenameFromInp")?.value ?? quickRenameFromVal).trim();
+      const toV = (container.querySelector("#uvRenameToInp")?.value ?? quickRenameToVal).trim();
+      if (!fromV || !toV) {
+        alert("Udfyld både nuværende tag og nyt tag (f.eks. VIES Fodbold/17-18).");
+        return;
+      }
+      const res = renameTagAcrossWorkspace(state, fromV, toV, { cascadeChildren: true, touchAthleteTimestamps: true });
+      if (!res.ok) {
+        alert(res.reason || "Kunne ikke omdøbe tag.");
+        return;
+      }
+      if (userGroupFilter && normalizeNestedTagPath(userGroupFilter).toLowerCase() === res.fromTag.toLowerCase()) {
+        userGroupFilter = res.toTag;
+      }
+      quickRenameNotice = `✓ Omdøbte "${res.fromTag}" → "${res.toTag}" (${res.athletesUpdated} udøvere og ${res.teamsUpdated} hold opdateret).`;
+      quickRenameFromVal = "";
+      quickRenameToVal = "";
+      showQuickTagRenameBox = false;
+      onMutate({ athletes: res.touchedAthletes || [], syncMeta: true, rerender: true });
+    };
+  }
   container.querySelector("#uvCatFilterSel").onchange = (e) => {
     userCategoryFilter = e.target.value;
-    pendingBulkSex = null;
     rerenderSelf();
   };
-  container.querySelector("#uvSexFilterSel").onchange = (e) => { userSexFilter = e.target.value; pendingBulkSex = null; rerenderSelf(); };
+  container.querySelector("#uvSexFilterSel").onchange = (e) => { userSexFilter = e.target.value;rerenderSelf(); };
   const hideExChk = container.querySelector("#uvHideExamplesChk");
   if (hideExChk) {
     hideExChk.onchange = (e) => {
@@ -410,31 +529,6 @@ export function renderUsersView({
       onMutate({ athlete: ath, rerender: true });
     };
   });
-
-  // Bulk set sex
-  const bulkM = container.querySelector("#uvBulkSetMaleBtn");
-  if (bulkM) bulkM.onclick = () => { pendingBulkSex = "Mand"; rerenderSelf(); };
-  const bulkF = container.querySelector("#uvBulkSetFemaleBtn");
-  if (bulkF) bulkF.onclick = () => { pendingBulkSex = "Kvinde"; rerenderSelf(); };
-  const cancelBulk = container.querySelector("#uvCancelBulkSexBtn");
-  if (cancelBulk) cancelBulk.onclick = () => { pendingBulkSex = null; rerenderSelf(); };
-  const confirmBulk = container.querySelector("#uvConfirmBulkSexBtn");
-  if (confirmBulk) {
-    confirmBulk.onclick = () => {
-      const targetSex = pendingBulkSex;
-      pendingBulkSex = null;
-      if (!targetSex) return;
-      const touched = [];
-      for (const ath of filtered) {
-        if (ath.profile.sex !== targetSex) {
-          ath.profile.sex = targetSex;
-          ath.updatedAt = Date.now();
-          touched.push(ath);
-        }
-      }
-      onMutate({ athletes: touched, rerender: true });
-    };
-  }
 
   // Interactive Hold / Tag Chips & Popover wiring!
   const updateAthleteTags = (ath, nextTagsArray) => {
@@ -468,9 +562,36 @@ export function renderUsersView({
       openDropdownAthId = null;
       rerenderSelf();
       if (openTagPopoverAthId) {
-        const inp = container.querySelector(`[data-newtaginp="${openTagPopoverAthId}"]`);
-        if (inp) setTimeout(() => inp.focus(), 10);
+        const sInp = container.querySelector(`[data-tagpopsearch="${openTagPopoverAthId}"]`);
+        if (sInp) setTimeout(() => sInp.focus(), 10);
       }
+    };
+  });
+
+  container.querySelectorAll("[data-tagpopsearch]").forEach((sInp) => {
+    sInp.onclick = (e) => e.stopPropagation();
+    sInp.oninput = () => {
+      const aid = sInp.dataset.tagpopsearch;
+      const listEl = container.querySelector(`[data-tagpoplist="${aid}"]`);
+      if (!listEl) return;
+      const q = sInp.value.trim().toLowerCase();
+      const btns = Array.from(listEl.querySelectorAll("[data-togtagath]"));
+      if (!q) {
+        btns.forEach((b) => b.classList.remove("hidden"));
+        return;
+      }
+      const toks = q.split(/\s+/).filter(Boolean);
+      const showLows = new Set();
+      for (const b of btns) {
+        const low = b.dataset.taglow || "";
+        if (toks.every((t) => low.includes(t))) {
+          showLows.add(low);
+          for (const anc of getNestedTagAncestors(b.dataset.tagval || "")) {
+            showLows.add(anc.toLowerCase());
+          }
+        }
+      }
+      btns.forEach((b) => b.classList.toggle("hidden", !showLows.has(b.dataset.taglow || "")));
     };
   });
 

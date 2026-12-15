@@ -1,37 +1,38 @@
-// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v51 — med Graceful Offline & CDN Runtime-Cache)
-const APP_VERSION = "v51";
-const CACHE_NAME = "force-spring-test-lab-v51";
+// sw.js — Hurtig & sikker PWA Service Worker til Kraft & Test-Lab (v69 — med Graceful Offline & CDN Runtime-Cache)
+const APP_VERSION = "v69";
+const CACHE_NAME = "force-spring-test-lab-v69";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
   "./assets/pwa-icon.svg",
   "./assets/logo.svg",
-  "./css/base.css?v=51",
-  "./css/layout.css?v=51",
-  "./css/components.css?v=51",
-  "./css/charts.css?v=51",
-  "./css/feedback-print.css?v=51",
-  "./js/app.js?v=51",
-  "./js/storage.js?v=51",
-  "./js/acp-parser.js?v=51",
-  "./js/charts-svg.js?v=51",
-  "./js/cloud-sync.js?v=51",
-  "./js/ipad-helper.js?v=51",
-  "./js/focus-guard.js?v=51",
-  "./js/qr-svg.js?v=51",
-  "./js/dnd-sortable.js?v=51",
-  "./js/ezejump-importer.js?v=51",
-  "./js/tester-combo.js?v=51",
-  "./js/forceplate-live.js?v=51",
-  "./js/views/data-view.js?v=51",
-  "./js/views/analysis-view.js?v=51",
-  "./js/views/profile-view.js?v=51",
-  "./js/views/overview-report-view.js?v=51",
-  "./js/views/teams-floor-view.js?v=51",
-  "./js/views/lab-analytics-view.js?v=51",
-  "./js/views/tests-hub-view.js?v=51",
-  "./js/views/users-view.js?v=51"
+  "./css/base.css?v=69",
+  "./css/layout.css?v=69",
+  "./css/components.css?v=69",
+  "./css/charts.css?v=69",
+  "./css/feedback-print.css?v=69",
+  "./js/app.js?v=69",
+  "./js/storage.js?v=69",
+  "./js/acp-parser.js?v=69",
+  "./js/charts-svg.js?v=69",
+  "./js/cloud-sync.js?v=69",
+  "./js/ipad-helper.js?v=69",
+  "./js/focus-guard.js?v=69",
+  "./js/qr-svg.js?v=69",
+  "./js/dnd-sortable.js?v=69",
+  "./js/ezejump-importer.js?v=69",
+  "./js/tester-combo.js?v=69",
+  "./js/tag-picker.js?v=69",
+  "./js/forceplate-live.js?v=69",
+  "./js/views/data-view.js?v=69",
+  "./js/views/analysis-view.js?v=69",
+  "./js/views/profile-view.js?v=69",
+  "./js/views/overview-report-view.js?v=69",
+  "./js/views/teams-floor-view.js?v=69",
+  "./js/views/lab-analytics-view.js?v=69",
+  "./js/views/tests-hub-view.js?v=69",
+  "./js/views/users-view.js?v=69"
 ];
 
 // Tilladte statiske CDN-biblioteker (SheetJS til .xlsx, html2canvas til PNG, og statiske Firebase SDK JS-moduler)

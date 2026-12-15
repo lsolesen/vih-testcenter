@@ -19,11 +19,17 @@ import {
   getEffectiveTeamStartDate,
   isDefaultFloorIpadModule,
   normalizeSexValue,
+  normalizeNestedTagPath,
+  splitNestedTagSegments,
+  getNestedTagAncestors,
+  buildHierarchicalTagOptions,
+  previewRenameTagAcrossWorkspace,
+  renameTagAcrossWorkspace,
   uid
-} from "../storage.js?v=51";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
-import { attachDragSort } from "../dnd-sortable.js?v=51";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=51";
+} from "../storage.js?v=69";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
+import { attachDragSort } from "../dnd-sortable.js?v=69";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=69";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -38,7 +44,7 @@ import {
   makeCanonicalMergePairKey,
   compareAthleteDobs,
   normName
-} from "../ezejump-importer.js?v=51";
+} from "../ezejump-importer.js?v=69";
 
 let activeSubTab = "teams_list"; // 'teams_list' | 'merge' | 'disciplines'
 
@@ -47,6 +53,17 @@ let teamSearchQuery = "";
 let teamDiscFilter = "";
 let teamCategoryFilter = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let teamSexFilter = ""; // '' | 'Mand' | 'Kvinde' | 'Begge'
+const COLLAPSED_FOLDERS_KEY = "kraft_collapsed_team_folders_v1";
+const collapsedTeamFolders = new Set((() => {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_FOLDERS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.map((s) => String(s).toLowerCase()) : [];
+  } catch { return []; }
+})());
+function persistCollapsedTeamFolders() {
+  try { localStorage.setItem(COLLAPSED_FOLDERS_KEY, JSON.stringify(Array.from(collapsedTeamFolders))); } catch {}
+}
 let teamSortBy = "date"; // 'date' | 'name'
 let teamSortDir = "desc"; // 'desc' | 'asc'
 let showNewTeamDrawer = false;
@@ -765,11 +782,12 @@ export function renderTeamsFloorView({
         </div>
       ` : ""}
 
-      <!-- Clean Full-Width Scalable Team List -->
+      <!-- Clean Full-Width Scalable Team List (with automatic nested folder headers for slash tags) -->
       <div style="display:flex;flex-direction:column;gap:9px;" class="mt-8 mb-12">
-        ${filteredTeams.map((tm) => {
+        ${(() => {
+          const renderOneTeamCard = (tm, { isNestedChild = false, displayShortName = null } = {}) => {
           const disc = getDisciplineById(tm.disciplineId, state.labSettings);
-          const tmMembers = membersByTagLow.get(String(tm.tag || tm.name || "").toLowerCase()) || [];
+          const tmMembers = membersByTagLow.get(normalizeNestedTagPath(tm.tag || tm.name || "").toLowerCase()) || [];
           const count = tmMembers.length;
           const tmDups = 0;
           const hasOverride = Array.isArray(tm.customModules) && tm.customModules.length > 0;
@@ -884,13 +902,15 @@ export function renderTeamsFloorView({
             `;
           }
 
+          const normTmTag = normalizeNestedTagPath(tm.tag || tm.name || "");
           return `
             <div>
-              <div class="team-hub-row">
+              <div class="team-hub-row" draggable="true" data-drag-tmid="${esc(tm.id)}" data-drag-tag="${esc(normTmTag)}" data-drop-team-tag="${esc(normTmTag)}">
                 <div style="flex:1 1 300px;min-width:0;">
-                  <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="team-drag-grip" title="Træk for at lægge under en mappe, et andet hold eller flytte til rodniveau">⠿</span>
                     <button type="button" class="team-clickable-name open-team-roster-btn" data-tmtag="${esc(tm.tag)}" title="Klik for at se og administrere deltagerne på ${esc(tm.name)}">
-                      <span>${esc(tm.name)}</span>
+                      <span>${isNestedChild ? `↳ ${esc(displayShortName || tm.name)}` : esc(tm.name)}</span>
                     </button>
                     ${(() => {
                       const tCat = formatTeamCategoryBadge(getEffectiveTeamCategory(tm));
@@ -969,13 +989,135 @@ export function renderTeamsFloorView({
               ${isImpOpen ? renderTeamInlineImportDrawer(tm) : ""}
             </div>
           `;
-        }).join("") || `
-          <div class="card">
-            <div class="card-body">
-              <p class="help-text">Ingen hold matcher filteret. Klik på <strong>+ Opret nyt hold</strong> øverst til højre for at oprette et hold.</p>
+          };
+
+          if (!filteredTeams.length) {
+            return `
+              <div class="card">
+                <div class="card-body">
+                  <p class="help-text">Ingen hold matcher filteret. Klik på <strong>+ Opret nyt hold</strong> øverst til højre for at oprette et hold.</p>
+                </div>
+              </div>
+            `;
+          }
+
+          const folderGroups = new Map();
+          const rawFlatTeams = [];
+          for (const tm of filteredTeams) {
+            const segs = splitNestedTagSegments(tm.tag || tm.name || "");
+            if (segs.length > 1) {
+              const parentPath = segs.slice(0, -1).join("/");
+              const pLow = parentPath.toLowerCase();
+              if (!folderGroups.has(pLow)) folderGroups.set(pLow, { parentPath, teams: [], parentTeamObj: null });
+              folderGroups.get(pLow).teams.push({ tm, shortName: segs[segs.length - 1] });
+            } else {
+              rawFlatTeams.push(tm);
+            }
+          }
+
+          // Hvis et overhold allerede fungerer som samlende mappe for under-hold:
+          // - Har det 0 egne udøvere, skjules det som duplikeret enkelt-kort (mappen ER overholdet)
+          // - Har det egne udøvere, vises det øverst inde i mappen som direkte tilknyttet
+          const flatTeams = [];
+          for (const tm of rawFlatTeams) {
+            const tLow = normalizeNestedTagPath(tm.tag || tm.name || "").toLowerCase();
+            if (folderGroups.has(tLow)) {
+              const directMembers = membersByTagLow.get(tLow) || [];
+              if (directMembers.length > 0) {
+                folderGroups.get(tLow).parentTeamObj = tm;
+              }
+              continue;
+            }
+            flatTeams.push(tm);
+          }
+
+          let outHtml = `
+            <div id="tmRootDropZone" class="team-root-dropzone" data-drop-root="1">
+              <span><strong>⠿ Drag &amp; Drop hierarki:</strong> Træk et hold ind over en <strong>📁 mappe</strong> eller et andet hold for at oprette under-hold — eller slip her for at flytte et under-hold ud på <strong>rodniveau</strong>.</span>
             </div>
+          `;
+          const sortedFolders = Array.from(folderGroups.values()).sort((a, b) =>
+            a.parentPath.localeCompare(b.parentPath, "da", { numeric: true, sensitivity: "base" })
+          );
+          for (const fg of sortedFolders) {
+            const fLow = fg.parentPath.toLowerCase();
+            const isCollapsed = collapsedTeamFolders.has(fLow);
+            // Saml unikke udøvere på tværs af mappen OG alle dens under-hold
+            const uniqueFolderAthIds = new Set();
+            for (const a of (membersByTagLow.get(fLow) || [])) uniqueFolderAthIds.add(a.id);
+            for (const { tm } of fg.teams) {
+              const cLow = normalizeNestedTagPath(tm.tag || tm.name || "").toLowerCase();
+              for (const a of (membersByTagLow.get(cLow) || [])) uniqueFolderAthIds.add(a.id);
+            }
+            const totalFolderCount = uniqueFolderAthIds.size;
+
+            outHtml += `
+              <div class="team-folder-card ${isCollapsed ? "is-collapsed" : ""}" data-drop-folder="${esc(fg.parentPath)}">
+                <div class="flex-between" style="gap:8px;flex-wrap:wrap;padding:2px 4px;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-ghost btn-xs toggle-folder-collapse-btn" data-folderlow="${esc(fLow)}" style="padding:2px 6px;font-weight:800;font-size:13px;" title="${isCollapsed ? "Fold mappen ud" : "Luk mappen sammen"}">
+                      ${isCollapsed ? "▸" : "▾"}
+                    </button>
+                    <strong class="toggle-folder-collapse-btn" data-folderlow="${esc(fLow)}" style="font-size:14.5px;color:#0f1d2d;cursor:pointer;" title="${isCollapsed ? "Klik for at folde ud" : "Klik for at skjule under-hold"}">
+                      ${isCollapsed ? "📁" : "📂"} ${esc(fg.parentPath)}
+                    </strong>
+                    <span class="badge badge-neutral">${fg.teams.length} under-hold</span>
+                    <button type="button" class="btn btn-ghost btn-xs rename-folder-btn" data-folderpath="${esc(fg.parentPath)}" title="Omdøb mappen og alle dens under-hold">✎ Omdøb mappe</button>
+                  </div>
+                  <button type="button" class="badge badge-tag-pill open-team-roster-btn" data-tmtag="${esc(fg.parentPath)}" style="font-size:11.5px;padding:3px 10px;cursor:pointer;" title="Se alle deltagere på tværs af ${esc(fg.parentPath)}">
+                    👥 ${totalFolderCount} deltager${totalFolderCount === 1 ? "" : "e"} i alt →
+                  </button>
+                </div>
+                ${!isCollapsed ? `
+                  <div style="display:flex;flex-direction:column;gap:7px;padding-left:10px;border-left:3px solid #7dd3fc;">
+                    ${fg.parentTeamObj ? renderOneTeamCard(fg.parentTeamObj, { isNestedChild: true, displayShortName: `${fg.parentPath} (direkte)` }) : ""}
+                    ${fg.teams.map(({ tm, shortName }) => renderOneTeamCard(tm, { isNestedChild: true, displayShortName: shortName })).join("")}
+                  </div>
+                ` : ""}
+              </div>
+            `;
+          }
+
+          if (flatTeams.length) {
+            outHtml += flatTeams.map((tm) => renderOneTeamCard(tm, { isNestedChild: false })).join("");
+          }
+          return outHtml;
+        })()}
+      </div>
+    ` : ""}
+
+    ${activeSubTab === "teams_list" ? `
+      <div class="card mb-12" style="background:#f8fafc;border:1.5px solid #cbd5e1;">
+        <div class="card-body" style="padding:12px 14px;">
+          <h3 style="font-size:13.5px;margin:0 0 2px;">🏷️ Hurtig omdøbning &amp; Nested Tags (<code>/</code>, <code>:</code>, <code>::</code>)</h3>
+          <div class="help-text" style="font-size:11.5px;">Bevar eksisterende tags og strukturér dem løbende (f.eks. <code>VIES Fodbold 17-18</code> → <code>VIES Fodbold/17-18</code>). Årgange som <code>25/26</code> og <code>19/20</code> beskyttes automatisk.</div>
+          <div class="flex-between mt-8" style="gap:8px;flex-wrap:wrap;">
+            <input
+              id="tmQuickRenameFromInp"
+              list="tmKnownTagsList"
+              type="text"
+              class="compact-input"
+              style="flex:1 1 200px;min-width:175px;"
+              placeholder="Eksisterende tag (f.eks. VIES Fodbold 17-18)"
+            />
+            <span style="font-weight:800;color:#64748b;">→</span>
+            <input
+              id="tmQuickRenameToInp"
+              type="text"
+              class="compact-input"
+              style="flex:1 1 220px;min-width:195px;"
+              placeholder="Nyt tag (f.eks. VIES Fodbold/17-18)"
+            />
+            <button type="button" id="tmExecQuickRenameBtn" class="btn btn-secondary btn-sm">🏷️ Omdøb tag overalt</button>
           </div>
-        `}
+          <div id="tmQuickRenamePreview" class="help-text mt-6" style="font-size:11.5px;font-weight:700;color:#0f5c8a;"></div>
+          <datalist id="tmKnownTagsList">
+            ${buildHierarchicalTagOptions([
+              ...(state.labSettings?.knownGroups || []),
+              ...teams.map((t) => t.tag || t.name || "")
+            ]).map((o) => `<option value="${esc(o.value)}"></option>`).join("")}
+          </datalist>
+        </div>
       </div>
     ` : ""}
 
@@ -1350,6 +1492,198 @@ export function renderTeamsFloorView({
 
   // ==================== TAB 1: TEAMS LIST & INLINE IMPORT ====================
   if (activeSubTab === "teams_list") {
+    const updateTmRenamePreview = () => {
+      const prevEl = container.querySelector("#tmQuickRenamePreview");
+      if (!prevEl) return;
+      const fromV = (container.querySelector("#tmQuickRenameFromInp")?.value || "").trim();
+      const toV = (container.querySelector("#tmQuickRenameToInp")?.value || "").trim();
+      if (!fromV || !toV) {
+        prevEl.textContent = "";
+        return;
+      }
+      const p = previewRenameTagAcrossWorkspace(state, fromV, toV, { cascadeChildren: true });
+      if (!p.ok) {
+        prevEl.textContent = "";
+        return;
+      }
+      prevEl.textContent = `Forhåndsvisning: "${p.fromTag}" → "${p.toTag}" opdaterer ${p.athletesCount} udøver${p.athletesCount === 1 ? "" : "e"} og ${p.teamsCount} hold.`;
+    };
+    const tmRenFrom = container.querySelector("#tmQuickRenameFromInp");
+    const tmRenTo = container.querySelector("#tmQuickRenameToInp");
+    if (tmRenFrom) tmRenFrom.oninput = updateTmRenamePreview;
+    if (tmRenTo) tmRenTo.oninput = updateTmRenamePreview;
+
+    const execTmRenBtn = container.querySelector("#tmExecQuickRenameBtn");
+    if (execTmRenBtn) {
+      execTmRenBtn.onclick = () => {
+        const fromV = (container.querySelector("#tmQuickRenameFromInp")?.value || "").trim();
+        const toV = (container.querySelector("#tmQuickRenameToInp")?.value || "").trim();
+        if (!fromV || !toV) {
+          alert("Angiv både eksisterende tag og nyt tag.");
+          return;
+        }
+        const res = renameTagAcrossWorkspace(state, fromV, toV, { cascadeChildren: true, touchAthleteTimestamps: true });
+        if (!res.ok) {
+          alert(res.reason || "Kunne ikke omdøbe tag.");
+          return;
+        }
+        teamBannerMsg = `✓ Omdøbte "${res.fromTag}" → "${res.toTag}" (${res.athletesUpdated} udøvere og ${res.teamsUpdated} hold).`;
+        onMutate({ athletes: res.touchedAthletes || [], syncMeta: true, rerender: true });
+      };
+    }
+
+    // ==================== DRAG-AND-DROP TEAM / TAG HIERARCHY WIRING ====================
+    let draggedTeamTag = "";
+    const clearAllDropHighlights = () => {
+      container.querySelectorAll(".is-drop-target").forEach((el) => el.classList.remove("is-drop-target"));
+    };
+
+    const computeChildLeafName = (sourceTag, targetParentPath) => {
+      const srcNorm = normalizeNestedTagPath(sourceTag || "");
+      const srcSegs = splitNestedTagSegments(srcNorm);
+      let leaf = srcSegs.length > 1 ? srcSegs[srcSegs.length - 1] : srcNorm;
+      const parentLow = String(targetParentPath || "").toLowerCase();
+      // Hvis holdnavnet allerede starter med mappenavnet (f.eks. "VIES Fodbold 17-18" -> mappe "VIES Fodbold"), så fjern dublet-præfikset!
+      if (parentLow && leaf.toLowerCase().startsWith(parentLow)) {
+        const rest = leaf.slice(parentLow.length).replace(/^[\s\-–—:\/]+/, "").trim();
+        if (rest) leaf = rest;
+      }
+      return leaf || srcNorm;
+    };
+
+    const executeHierarchyMove = (sourceTag, newTargetTag) => {
+      const srcNorm = normalizeNestedTagPath(sourceTag || "");
+      const dstNorm = normalizeNestedTagPath(newTargetTag || "");
+      if (!srcNorm || !dstNorm || srcNorm.toLowerCase() === dstNorm.toLowerCase()) return;
+      if (dstNorm.toLowerCase().startsWith(srcNorm.toLowerCase() + "/")) return;
+      const res = renameTagAcrossWorkspace(state, srcNorm, dstNorm, { cascadeChildren: true, touchAthleteTimestamps: true });
+      if (!res.ok) {
+        teamBannerMsg = `⚠️ ${res.reason || "Kunne ikke flytte holdet."}`;
+        rerenderSelf();
+        return;
+      }
+      teamBannerMsg = `✓ Flyttede "${res.fromTag}" → "${res.toTag}" (${res.athletesUpdated} udøvere og ${res.teamsUpdated} hold opdateret).`;
+      onMutate({ athletes: res.touchedAthletes || [], syncMeta: true, rerender: true });
+    };
+
+    container.querySelectorAll(".team-hub-row[draggable='true']").forEach((row) => {
+      row.ondragstart = (e) => {
+        if (e.target.closest("button, input, select, a")) {
+          e.preventDefault();
+          return;
+        }
+        draggedTeamTag = row.dataset.dragTag || "";
+        row.classList.add("is-dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", draggedTeamTag);
+        }
+      };
+      row.ondragend = () => {
+        draggedTeamTag = "";
+        row.classList.remove("is-dragging");
+        clearAllDropHighlights();
+      };
+      row.ondragover = (e) => {
+        const targetTag = row.dataset.dropTeamTag || "";
+        if (!draggedTeamTag || !targetTag || draggedTeamTag.toLowerCase() === targetTag.toLowerCase()) return;
+        if (targetTag.toLowerCase().startsWith(draggedTeamTag.toLowerCase() + "/")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        clearAllDropHighlights();
+        row.classList.add("is-drop-target");
+      };
+      row.ondragleave = (e) => {
+        if (!row.contains(e.relatedTarget)) row.classList.remove("is-drop-target");
+      };
+      row.ondrop = (e) => {
+        const targetTag = row.dataset.dropTeamTag || "";
+        const srcTag = draggedTeamTag || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+        clearAllDropHighlights();
+        if (!srcTag || !targetTag || srcTag.toLowerCase() === targetTag.toLowerCase()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const leaf = computeChildLeafName(srcTag, targetTag);
+        executeHierarchyMove(srcTag, `${targetTag}/${leaf}`);
+      };
+    });
+
+    container.querySelectorAll(".team-folder-card[data-drop-folder]").forEach((folderEl) => {
+      folderEl.ondragover = (e) => {
+        const folderPath = folderEl.dataset.dropFolder || "";
+        if (!draggedTeamTag || !folderPath) return;
+        if (folderPath.toLowerCase() === draggedTeamTag.toLowerCase() || folderPath.toLowerCase().startsWith(draggedTeamTag.toLowerCase() + "/")) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        if (!e.target.closest(".team-hub-row.is-drop-target")) {
+          clearAllDropHighlights();
+          folderEl.classList.add("is-drop-target");
+        }
+      };
+      folderEl.ondragleave = (e) => {
+        if (!folderEl.contains(e.relatedTarget)) folderEl.classList.remove("is-drop-target");
+      };
+      folderEl.ondrop = (e) => {
+        if (e.target.closest(".team-hub-row[data-drop-team-tag]") && e.defaultPrevented) return;
+        const folderPath = folderEl.dataset.dropFolder || "";
+        const srcTag = draggedTeamTag || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+        clearAllDropHighlights();
+        if (!srcTag || !folderPath) return;
+        e.preventDefault();
+        const leaf = computeChildLeafName(srcTag, folderPath);
+        executeHierarchyMove(srcTag, `${folderPath}/${leaf}`);
+      };
+    });
+
+    const rootDropEl = container.querySelector("#tmRootDropZone");
+    if (rootDropEl) {
+      rootDropEl.ondragover = (e) => {
+        if (!draggedTeamTag) return;
+        const segs = splitNestedTagSegments(draggedTeamTag);
+        if (segs.length <= 1) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        clearAllDropHighlights();
+        rootDropEl.classList.add("is-drop-target");
+      };
+      rootDropEl.ondragleave = () => rootDropEl.classList.remove("is-drop-target");
+      rootDropEl.ondrop = (e) => {
+        const srcTag = draggedTeamTag || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+        clearAllDropHighlights();
+        if (!srcTag) return;
+        const segs = splitNestedTagSegments(srcTag);
+        if (segs.length <= 1) return;
+        e.preventDefault();
+        const leaf = segs[segs.length - 1];
+        const existingRoot = (state.labSettings?.teams || []).some(
+          (t) => normalizeNestedTagPath(t.tag || t.name || "").toLowerCase() === leaf.toLowerCase()
+        );
+        const flatTarget = existingRoot ? segs.join(" ") : leaf;
+        executeHierarchyMove(srcTag, flatTarget);
+      };
+    }
+
+    container.querySelectorAll(".rename-folder-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const oldPath = btn.dataset.folderpath || "";
+        if (!oldPath) return;
+        const nextPath = window.prompt(`Omdøb mappen "${oldPath}" (alle under-hold følger automatisk med):`, oldPath);
+        if (!nextPath || nextPath.trim() === oldPath) return;
+        executeHierarchyMove(oldPath, nextPath.trim());
+      };
+    });
+
+    container.querySelectorAll(".toggle-folder-collapse-btn").forEach((el) => {
+      el.onclick = () => {
+        const fLow = el.dataset.folderlow || "";
+        if (!fLow) return;
+        if (collapsedTeamFolders.has(fLow)) collapsedTeamFolders.delete(fLow);
+        else collapsedTeamFolders.add(fLow);
+        persistCollapsedTeamFolders();
+        rerenderSelf();
+      };
+    });
     container.querySelector("#tmSearchInp").oninput = (e) => { teamSearchQuery = e.target.value; rerenderSelf(); };
     container.querySelector("#tmDiscFilterSel").onchange = (e) => { teamDiscFilter = e.target.value; rerenderSelf(); };
     const catFilterEl = container.querySelector("#tmCatFilterSel");

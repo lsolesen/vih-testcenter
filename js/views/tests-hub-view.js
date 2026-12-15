@@ -2,6 +2,7 @@
 import {
   getAllTestModules,
   getModuleById,
+  splitFieldHeaderParts,
   formatModuleOptionLabel,
   isDefaultFloorIpadModule,
   getDisciplineById,
@@ -22,13 +23,18 @@ import {
   yoyoMetersToLevelShuttle,
   recordClearedMetricStamp,
   clearFieldTombstoneOnSet,
+  normalizeNestedTagPath,
+  getNestedTagAncestors,
+  tagMatchesFilterOrScope,
+  buildHierarchicalTagOptions,
   uid
-} from "../storage.js?v=51";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
-import { attachDragSort } from "../dnd-sortable.js?v=51";
-import { openForcePlateLiveArena } from "../forceplate-live.js?v=51";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=51";
-import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=51";
+} from "../storage.js?v=69";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
+import { attachDragSort } from "../dnd-sortable.js?v=69";
+import { openForcePlateLiveArena } from "../forceplate-live.js?v=69";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=69";
+import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=69";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -40,7 +46,7 @@ import {
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
   findTeamMergeSuggestions
-} from "../ezejump-importer.js?v=51";
+} from "../ezejump-importer.js?v=69";
 
 let filterTeamCat = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let filterDiscId = "";
@@ -188,25 +194,43 @@ export function renderTestsHubView({
     if (filterTeamSex && getEffectiveTeamSex(tm) !== filterTeamSex) return false;
     return true;
   });
-  if (filterTeamId && !teamsMatchingTopFilters.some((t) => t.id === filterTeamId)) {
-    filterTeamId = "";
+  const thCandidateTags = teamsMatchingTopFilters.map((tm) => String(tm.tag || tm.name || "").trim()).filter(Boolean);
+  const thHierTagOpts = buildHierarchicalTagOptions(thCandidateTags);
+  const filterTeamByIdObj = filterTeamId ? allTeams.find((t) => t.id === filterTeamId) : null;
+  const activeFilterTeamTag = filterTeamByIdObj
+    ? String(filterTeamByIdObj.tag || filterTeamByIdObj.name || "").trim()
+    : (filterTeamId && filterTeamId.startsWith("tag:") ? filterTeamId.slice(4) : "");
+
+  if (filterTeamId) {
+    const validById = teamsMatchingTopFilters.some((t) => t.id === filterTeamId);
+    const validByTag = activeFilterTeamTag && thHierTagOpts.some((o) => o.low === normalizeNestedTagPath(activeFilterTeamTag).toLowerCase());
+    if (!validById && !validByTag) {
+      filterTeamId = "";
+    }
   }
 
-  // O(N) single-pass index of visible athletes per team tag
+  // O(N) single-pass index of visible athletes per normalized team tag + nested ancestor tags
   const membersByTagLow = new Map();
+  const addAthToTagIdx = (tagKey, ath) => {
+    if (!tagKey) return;
+    let arr = membersByTagLow.get(tagKey);
+    if (!arr) { arr = []; membersByTagLow.set(tagKey, arr); }
+    if (!arr.includes(ath)) arr.push(ath);
+  };
   for (const a of visibleAthletes) {
     for (const rawT of (a.profile?.tags || [])) {
-      const tl = String(rawT || "").toLowerCase();
-      if (!tl) continue;
-      let arr = membersByTagLow.get(tl);
-      if (!arr) { arr = []; membersByTagLow.set(tl, arr); }
-      arr.push(a);
+      const normT = normalizeNestedTagPath(rawT);
+      if (!normT) continue;
+      addAthToTagIdx(normT.toLowerCase(), a);
+      for (const anc of getNestedTagAncestors(normT)) {
+        addAthToTagIdx(anc.toLowerCase(), a);
+      }
     }
   }
 
   // Helper to get members & discovered rounds (including team.plannedRounds on empty teams!) for ANY team in O(team_size)
   const buildRoundsForTeam = (tm) => {
-    const tg = String(tm?.tag || tm?.name || "").toLowerCase();
+    const tg = normalizeNestedTagPath(tm?.tag || tm?.name || "").toLowerCase();
     const members = (tg && membersByTagLow.get(tg)) || [];
     const rMap = new Map();
 
@@ -293,7 +317,13 @@ export function renderTestsHubView({
     if (!matchesTeamCatFilter(tm)) continue;
     if (filterDiscId && tm.disciplineId !== filterDiscId) continue;
     if (filterTeamSex && getEffectiveTeamSex(tm) !== filterTeamSex) continue;
-    if (filterTeamId && tm.id !== filterTeamId) continue;
+    if (filterTeamId) {
+      if (filterTeamId.startsWith("tag:")) {
+        if (!tagMatchesFilterOrScope(tm.tag || tm.name || "", filterTeamId.slice(4))) continue;
+      } else if (tm.id !== filterTeamId) {
+        continue;
+      }
+    }
     allCandidateRounds.push(...info.rounds);
   }
 
@@ -482,13 +512,11 @@ export function renderTestsHubView({
               <option value="Begge" ${filterTeamSex === "Begge" ? "selected" : ""}>⚥ Begge køn</option>
             </select>
 
-            <select id="thTeamSelect" class="select-input hub-sel-sm" style="font-weight:800;${filterTeamId ? "border-color:#0284c7;background:#f0f9ff;" : ""}">
-              <option value="">🏟️ Alle hold (${teamsMatchingTopFilters.length})</option>
-              ${teamsMatchingTopFilters.map((tm) => {
-                const d = getDisciplineById(tm.disciplineId, state.labSettings);
-                return `<option value="${esc(tm.id)}" ${tm.id === filterTeamId ? "selected" : ""}>${esc(d?.emoji || "🏟️")} ${esc(tm.name)}</option>`;
-              }).join("")}
-            </select>
+            ${renderTagPickerHtml({
+              id: "thTeamSelect",
+              value: activeFilterTeamTag,
+              allLabel: `🏟️ Alle hold (${teamsMatchingTopFilters.length})`
+            })}
 
             ${availableYears.length > 1 ? `
               <select id="thYearFilterSel" class="select-input hub-sel-xs" style="font-weight:700;">
@@ -1306,21 +1334,35 @@ export function renderTestsHubView({
             <table class="data-table floor-roster-table">
               <thead>
                 <tr>
-                  <th>Udøver (${visibleTeamMembers.length})</th>
+                  <th class="th-2line"><span class="th-2line-title">Udøver (${visibleTeamMembers.length})</span><span class="th-2line-unit">Deltager</span></th>
                   ${activeStationId === "__bio" ? `
-                    <th>Vægt (kg)</th>
-                    <th>Højde (cm)</th>
-                    <th>Fødselsdato</th>
-                    <th>Samtykke</th>
+                    <th class="th-2line"><span class="th-2line-title">Vægt</span><span class="th-2line-unit">kg</span></th>
+                    <th class="th-2line"><span class="th-2line-title">Højde</span><span class="th-2line-unit">cm</span></th>
+                    <th class="th-2line"><span class="th-2line-title">Fødselsdato</span><span class="th-2line-unit">ÅÅÅÅ-MM-DD</span></th>
+                    <th class="th-2line"><span class="th-2line-title">Samtykke</span><span class="th-2line-unit">Status</span></th>
                   ` : useMultiTrialFloorCols ? `
-                    ${Array.from({ length: stationTrialCols }, (_, i) => `<th>Forsøg #${i + 1} (${esc(editFields[0].unit)})</th>`).join("")}
-                    <th>★ Bedst <button type="button" id="thAddTrialColBtn" class="btn btn-ghost btn-xs" style="padding:0 5px;">+ forsøg</button></th>
-                    ${derivedFields.map((f) => `<th>${esc(f.label)}</th>`).join("")}
+                    ${Array.from({ length: stationTrialCols }, (_, i) => `
+                      <th class="th-2line"><span class="th-2line-title">Forsøg #${i + 1}</span><span class="th-2line-unit">${esc(editFields[0].unit || "")}</span></th>
+                    `).join("")}
+                    <th class="th-2line">
+                      <span class="th-2line-title">★ Bedst <button type="button" id="thAddTrialColBtn" class="btn btn-ghost btn-xs" style="padding:0 5px;">+ forsøg</button></span>
+                      <span class="th-2line-unit">${esc(editFields[0].unit || "")}</span>
+                    </th>
+                    ${derivedFields.map((f) => {
+                      const hp = splitFieldHeaderParts(f);
+                      return `<th class="th-2line" title="${esc(hp.fullLabel)}"><span class="th-2line-title">${esc(hp.title)}</span><span class="th-2line-unit">${hp.unit ? esc(hp.unit) : "&nbsp;"}</span></th>`;
+                    }).join("")}
                   ` : `
-                    ${editFields.map((f) => `<th>${esc(f.label)}</th>`).join("")}
-                    ${derivedFields.map((f) => `<th>${esc(f.label)}</th>`).join("")}
+                    ${editFields.map((f) => {
+                      const hp = splitFieldHeaderParts(f);
+                      return `<th class="th-2line" title="${esc(hp.fullLabel)}"><span class="th-2line-title">${esc(hp.title)}</span><span class="th-2line-unit">${hp.unit ? esc(hp.unit) : "&nbsp;"}</span></th>`;
+                    }).join("")}
+                    ${derivedFields.map((f) => {
+                      const hp = splitFieldHeaderParts(f);
+                      return `<th class="th-2line" title="${esc(hp.fullLabel)}"><span class="th-2line-title">${esc(hp.title)}</span><span class="th-2line-unit">${hp.unit ? esc(hp.unit) : "&nbsp;"}</span></th>`;
+                    }).join("")}
                   `}
-                  <th>Gå til person</th>
+                  <th class="th-2line"><span class="th-2line-title">Gå til person</span><span class="th-2line-unit">&nbsp;</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -1463,16 +1505,31 @@ export function renderTestsHubView({
     };
   }
 
-  const teamSelEl = container.querySelector("#thTeamSelect");
-  if (teamSelEl) {
-    teamSelEl.onchange = (e) => {
-      filterTeamId = e.target.value;
-      if (filterTeamId) createRoundTeamId = filterTeamId;
+  wireTagPicker({
+    container,
+    id: "thTeamSelect",
+    tags: thCandidateTags,
+    value: activeFilterTeamTag,
+    allLabel: `🏟️ Alle hold (${teamsMatchingTopFilters.length})`,
+    onChange: (nextTagVal) => {
+      if (!nextTagVal) {
+        filterTeamId = "";
+      } else {
+        const exactTm = teamsMatchingTopFilters.find(
+          (t) => normalizeNestedTagPath(t.tag || t.name || "").toLowerCase() === normalizeNestedTagPath(nextTagVal).toLowerCase()
+        );
+        if (exactTm) {
+          filterTeamId = exactTm.id;
+          createRoundTeamId = exactTm.id;
+        } else {
+          filterTeamId = `tag:${nextTagVal}`;
+        }
+      }
       overviewRoundsLimit = OVERVIEW_ROUNDS_STEP;
       pendingDeleteRoundTarget = null;
       rerenderSelf();
-    };
-  }
+    }
+  });
 
   const yrFilterEl = container.querySelector("#thYearFilterSel");
   if (yrFilterEl) {

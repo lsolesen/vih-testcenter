@@ -19,12 +19,12 @@ import {
   recordClearedMetricStamp,
   clearFieldTombstoneOnSet,
   uid
-} from "../storage.js?v=51";
-import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=51";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=51";
-import { attachDragSort } from "../dnd-sortable.js?v=51";
-import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=51";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=51";
+} from "../storage.js?v=69";
+import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=69";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
+import { attachDragSort } from "../dnd-sortable.js?v=69";
+import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=69";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=69";
 
 let jrPickLegs = "both";
 let jrPickArms = "two";
@@ -601,7 +601,21 @@ export function renderDataView({
                     <div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11.8px;font-weight:700;color:${modHasCrit ? "#991b1b" : "#92400e"};">
                       ${modQcFlags.map((fl) => `<span>${fl.severity === "critical" ? "🔴" : "🟡"} ${esc(fl.text)}</span>`).join(" · ")}
                     </div>
-                    ${acpTrials.length ? `<button type="button" class="btn btn-secondary btn-xs jump-analysis-btn" data-modid="${esc(mod.id)}">📈 Åbn kurve &amp; t0</button>` : ""}
+                    <div class="btn-group" style="flex-shrink:0;">
+                      ${mod.id === "yoyo_ir2" && modQcFlags.some((fl) => fl.code === "yoyo_ir2_likely_ir1" || /sandsynligvis løbet IR1/i.test(fl.text || "")) ? `
+                        <button type="button" class="btn btn-primary btn-xs switch-yoyo-ir2-to-ir1-btn" style="background:#0284c7;" title="Flyt distancen til Yo-Yo IR1, omregn trin/shuttles &amp; kondital, og fjern Yo-Yo IR2 fra testen">
+                          ⇄ Skift til Yo-Yo IR1
+                        </button>
+                      ` : ""}
+                      ${(mod.id === "sprint_football" || mod.id === "sprint_handball") && modQcFlags.some((fl) => fl.code === "sprint_30m_likely_20m" || /20m distance i 30m-felt|ligner 20m tid/i.test(fl.text || "")) ? `
+                        <button type="button" class="btn btn-primary btn-xs switch-sprint-30-to-20-btn" style="background:#0284c7;" title="Flyt 30m-tiderne over som 20m-tider under Sprint 5/10/20m (bevarer 5m og 10m mellemtider)">
+                          ${mod.id === "sprint_handball"
+                            ? `⇄ Flyt 30m-tid${test.metrics?.sprint_30m ? ` (${fmtVal(test.metrics.sprint_30m, 2)} s)` : ""} til 20m-feltet`
+                            : "⇄ Skift til Sprint 5/10/20m"}
+                        </button>
+                      ` : ""}
+                      ${acpTrials.length ? `<button type="button" class="btn btn-secondary btn-xs jump-analysis-btn" data-modid="${esc(mod.id)}">📈 Åbn kurve &amp; t0</button>` : ""}
+                    </div>
                   </div>
                 ` : ""}
                 ${renderModuleEquipmentPicker(mod)}
@@ -720,6 +734,8 @@ export function renderDataView({
                           label: mod.shortName || mod.name
                         })
                       : { outlierMap: new Map() };
+                    const skippedSet = new Set(test.trialsByModule?.[mod.id]?.skippedHigherCriticalIds || []);
+                    const bwKgHere = Number(test.weightKg) || 60;
                     return `
                     <div class="trial-pills-bar">
                       ${acpTrials.map((tr, idx) => {
@@ -727,13 +743,23 @@ export function renderDataView({
                         const pUnit = pField?.unit || "";
                         const isBest = tr.id === bestId;
                         const isPicked = (selMode === "best" && isBest) || selMode === tr.id;
+                        const qRes = tr.quality || diagnoseForceTrialQuality(tr, null, { moduleId: mod.id, bodyMassKg: bwKgHere });
                         const acpOut = acpOutMap.get(idx);
-                        const pillWarnStyle = acpOut
-                          ? (acpOut.severity === "critical" ? "border-color:#dc2626;" : "border-color:#d97706;")
+                        const isCrit = (!test.qcApproved && (qRes?.hasCritical || acpOut?.severity === "critical"));
+                        const isWarn = (!test.qcApproved && !isCrit && (qRes?.hasWarn || acpOut?.severity === "warn"));
+                        const isSkip = selMode === "best" && skippedSet.has(tr.id);
+                        const tipParts = [
+                          ...(qRes?.issues || []).map((x) => x.text),
+                          ...(acpOut ? [acpOut.reason] : [])
+                        ];
+                        const pillWarnStyle = isCrit
+                          ? "border-color:#dc2626;background:#fef2f2;"
+                          : isWarn
+                          ? "border-color:#d97706;"
                           : "";
                         return `
-                          <span class="trial-pill ${isBest ? "is-best" : ""} ${isPicked ? "is-selected" : ""}" style="${pillWarnStyle}" ${acpOut ? `title="${esc(acpOut.reason)}"` : ""} data-picktrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">
-                            <span>#${idx + 1}${isBest ? " ★" : ""}${acpOut ? (acpOut.severity === "critical" ? " 🔴" : " 🟡") : ""}: ${pVal !== undefined ? `${fmtVal(pVal, mod.primaryMetric.includes("force") ? 0 : 1)} ${pUnit}` : esc(tr.label)}</span>
+                          <span class="trial-pill ${isBest ? "is-best" : ""} ${isPicked ? "is-selected" : ""}" style="${pillWarnStyle}" ${tipParts.length ? `title="${esc(tipParts.join(" | "))}"` : ""} data-picktrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">
+                            <span>#${idx + 1}${isBest ? " ★" : ""}${isSkip ? " (Fravalgt)" : ""}${isCrit ? " 🔴" : isWarn ? " 🟡" : ""}: ${pVal !== undefined ? `${fmtVal(pVal, mod.primaryMetric.includes("force") ? 0 : 1)} ${pUnit}` : esc(tr.label)}</span>
                             <button type="button" class="tp-del" data-deltrial="${esc(tr.id)}" data-modid="${esc(mod.id)}">✕</button>
                           </span>
                         `;
@@ -1317,6 +1343,156 @@ export function renderDataView({
   });
   container.querySelectorAll(".jump-analysis-btn").forEach((btn) => {
     btn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); if (onJumpToAnalysis) onJumpToAnalysis(btn.dataset.modid); };
+  });
+
+  container.querySelectorAll(".switch-yoyo-ir2-to-ir1-btn").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      test.metrics = test.metrics || {};
+      let meters = Number(test.metrics.yoyo_ir2_m);
+      if (!Number.isFinite(meters) || meters <= 0) {
+        const lv = Number(test.metrics.yoyo_ir2_level);
+        const sh = Number(test.metrics.yoyo_ir2_shuttle) || 1;
+        if (Number.isFinite(lv) && lv > 0) {
+          meters = yoyoLevelShuttleToMeters("ir2", lv, sh);
+        }
+      }
+      if (!Number.isFinite(meters) || meters <= 0) return;
+
+      // Ryd Yo-Yo IR2 felter + sæt tombstones så Cloud Sync ikke genskaber IR2
+      const ir2Keys = ["yoyo_ir2_m", "yoyo_ir2_level", "yoyo_ir2_shuttle", "yoyo_ir2_vo2"];
+      for (const k of ir2Keys) delete test.metrics[k];
+      recordClearedMetricStamp(test, ir2Keys);
+
+      // Flyt distancen til Yo-Yo IR1 og omregn trin/shuttles til IR1-tabellen (kondital beregnes automatisk i recomputeTestSessionMetrics)
+      const ir1Keys = ["yoyo_ir1_m", "yoyo_ir1_level", "yoyo_ir1_shuttle", "yoyo_ir1_vo2"];
+      clearFieldTombstoneOnSet(test, ir1Keys);
+      test.metrics.yoyo_ir1_m = meters;
+      const lsIr1 = yoyoMetersToLevelShuttle("ir1", meters);
+      if (lsIr1) {
+        test.metrics.yoyo_ir1_level = lsIr1.level;
+        test.metrics.yoyo_ir1_shuttle = lsIr1.shuttle;
+      } else {
+        delete test.metrics.yoyo_ir1_level;
+        delete test.metrics.yoyo_ir1_shuttle;
+      }
+
+      // Kopiér evt. valgt udstyr fra IR2 til IR1
+      if (test.moduleEquipment?.yoyo_ir2 && !test.moduleEquipment?.yoyo_ir1) {
+        test.moduleEquipment = test.moduleEquipment || {};
+        test.moduleEquipment.yoyo_ir1 = test.moduleEquipment.yoyo_ir2;
+      }
+
+      // Erstat yoyo_ir2 med yoyo_ir1 på samme plads i activeModules (uden duplikat hvis yoyo_ir1 allerede er aktiv)
+      const curMods = Array.isArray(test.activeModules) ? [...test.activeModules] : [];
+      const ir2Idx = curMods.indexOf("yoyo_ir2");
+      const hasIr1 = curMods.includes("yoyo_ir1");
+      if (ir2Idx >= 0) {
+        if (hasIr1) curMods.splice(ir2Idx, 1);
+        else curMods[ir2Idx] = "yoyo_ir1";
+      } else if (!hasIr1) {
+        curMods.push("yoyo_ir1");
+      }
+      test.activeModules = curMods;
+
+      // Sørg for at Yo-Yo IR1-kortet er foldet ud så brugeren ser resultatet med det samme
+      if (Array.isArray(test.collapsedModules)) {
+        test.collapsedModules = test.collapsedModules.filter((id) => id !== "yoyo_ir1" && id !== "yoyo_ir2");
+      }
+      commit(true);
+    };
+  });
+
+  container.querySelectorAll(".switch-sprint-30-to-20-btn").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      test.metrics = test.metrics || {};
+
+      const s30Fallback = test.metrics.sprint_30m;
+
+      // 1) Flyt koblede sprint-løb fra sprint_football -> sprint_handball (sprint_30m -> sprint_20m, bevar 5m & 10m)
+      if (Array.isArray(test.coupledTrials?.sprint_football) && test.coupledTrials.sprint_football.length > 0) {
+        test.coupledTrials = test.coupledTrials || {};
+        const convertedRuns = test.coupledTrials.sprint_football.map((r) => {
+          const nextR = {};
+          if (r?.sprint_5m !== undefined && r?.sprint_5m !== "") nextR.sprint_5m = r.sprint_5m;
+          if (r?.sprint_10m !== undefined && r?.sprint_10m !== "") nextR.sprint_10m = r.sprint_10m;
+          if (r?.sprint_30m !== undefined && r?.sprint_30m !== "") nextR.sprint_20m = r.sprint_30m;
+          else if (r?.sprint_20m !== undefined && r?.sprint_20m !== "") nextR.sprint_20m = r.sprint_20m;
+          return nextR;
+        });
+        test.coupledTrials.sprint_handball = convertedRuns;
+        test.coupledTrials.sprint_football = [];
+        recordClearedMetricStamp(test, "__coupled_sprint_football");
+        clearFieldTombstoneOnSet(test, "__coupled_sprint_handball");
+        if (test.coupledTrialModes?.sprint_football && !test.coupledTrialModes?.sprint_handball) {
+          test.coupledTrialModes.sprint_handball = test.coupledTrialModes.sprint_football;
+        }
+      } else if (Array.isArray(test.coupledTrials?.sprint_handball) && test.coupledTrials.sprint_handball.length > 0) {
+        // Hvis kortet allerede er Sprint 5/10/20m med et tomt 20m-felt, så udfyld 20m-feltet i løbet fra det skjulte 30m-felt!
+        const s30Scalars = Array.isArray(test.scalarTrials?.sprint_30m) ? test.scalarTrials.sprint_30m : [];
+        let filledAny = false;
+        test.coupledTrials.sprint_handball.forEach((r, rIdx) => {
+          if (!r) return;
+          if (r.sprint_20m === undefined || r.sprint_20m === "" || r.sprint_20m === null) {
+            if (r.sprint_30m !== undefined && r.sprint_30m !== "") {
+              r.sprint_20m = r.sprint_30m;
+              delete r.sprint_30m;
+              filledAny = true;
+            } else if (s30Scalars[rIdx] !== undefined && s30Scalars[rIdx] !== "") {
+              r.sprint_20m = s30Scalars[rIdx];
+              filledAny = true;
+            }
+          }
+        });
+        if (!filledAny && s30Fallback !== undefined && s30Fallback !== null && s30Fallback !== "") {
+          const targetRun = test.coupledTrials.sprint_handball.find((r) => r && (r.sprint_20m === undefined || r.sprint_20m === "" || r.sprint_20m === null)) || test.coupledTrials.sprint_handball[0];
+          if (targetRun) targetRun.sprint_20m = s30Fallback;
+        }
+        clearFieldTombstoneOnSet(test, "__coupled_sprint_handball");
+      }
+
+      // 2) Flyt evt. scalarTrials for sprint_30m -> sprint_20m
+      if (Array.isArray(test.scalarTrials?.sprint_30m) && test.scalarTrials.sprint_30m.length > 0) {
+        test.scalarTrials.sprint_20m = [...test.scalarTrials.sprint_30m];
+        delete test.scalarTrials.sprint_30m;
+      }
+
+      // 3) Flyt metrics.sprint_30m -> metrics.sprint_20m og ryd 30m + max km/t med tombstones
+      const s30Val = test.metrics.sprint_30m;
+      if (s30Val !== undefined && s30Val !== null && s30Val !== "") {
+        test.metrics.sprint_20m = s30Val;
+      }
+      clearFieldTombstoneOnSet(test, ["sprint_20m", "sprint_5m", "sprint_10m"]);
+      delete test.metrics.sprint_30m;
+      delete test.metrics.sprint_max_kmh;
+      recordClearedMetricStamp(test, ["sprint_30m", "sprint_max_kmh"]);
+
+      // 4) Kopiér evt. valgt udstyr
+      if (test.moduleEquipment?.sprint_football && !test.moduleEquipment?.sprint_handball) {
+        test.moduleEquipment = test.moduleEquipment || {};
+        test.moduleEquipment.sprint_handball = test.moduleEquipment.sprint_football;
+      }
+
+      // 5) Erstat sprint_football med sprint_handball på samme plads i activeModules
+      const curMods = Array.isArray(test.activeModules) ? [...test.activeModules] : [];
+      const fbIdx = curMods.indexOf("sprint_football");
+      const hasHb = curMods.includes("sprint_handball");
+      if (fbIdx >= 0) {
+        if (hasHb) curMods.splice(fbIdx, 1);
+        else curMods[fbIdx] = "sprint_handball";
+      } else if (!hasHb) {
+        curMods.push("sprint_handball");
+      }
+      test.activeModules = curMods;
+
+      if (Array.isArray(test.collapsedModules)) {
+        test.collapsedModules = test.collapsedModules.filter((id) => id !== "sprint_handball" && id !== "sprint_football");
+      }
+      commit(true);
+    };
   });
 
   container.querySelector("#dtCommentArea").onchange = (e) => { test.comment = e.target.value; commit(false); };

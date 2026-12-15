@@ -272,12 +272,42 @@ export function analyzeImtpSeries(series, {
     }
   }
 
+  // Mål reel ro / oscillation i forspændingen FØR et evt. dyk / træk-start (fanger når udøveren står og pumper/vipper før trækket!)
+  const refBwN = bwN > 250 ? bwN : 60 * G;
+  const prePullDipPctBw = prePullDipN > 0 ? +((prePullDipN / refBwN) * 100).toFixed(1) : 0;
+  let preBaselineSdN = +sdN.toFixed(1);
+  let preBaselineRangeN = 0;
+  if (onsetSec >= 0.16) {
+    const quietEndSec = (prePullDipSec !== null && prePullDipN >= 25)
+      ? Math.max(0.10, prePullDipSec - 0.06)
+      : Math.max(0.10, onsetSec - 0.05);
+    const quietPts = series.filter((p) => p.t >= 0.01 && p.t <= quietEndSec);
+    if (quietPts.length >= 8) {
+      let qSum = 0;
+      let qMin = Infinity;
+      let qMax = -Infinity;
+      for (const p of quietPts) {
+        qSum += p.fz;
+        if (p.fz < qMin) qMin = p.fz;
+        if (p.fz > qMax) qMax = p.fz;
+      }
+      const qMean = qSum / quietPts.length;
+      let qVar = 0;
+      for (const p of quietPts) qVar += (p.fz - qMean) ** 2;
+      preBaselineSdN = +Math.sqrt(qVar / quietPts.length).toFixed(1);
+      preBaselineRangeN = +Math.max(0, qMax - qMin).toFixed(1);
+    }
+  }
+
   return {
     kind: "imtp",
     markers: {
       baselineN: +baselineN.toFixed(1),
       baselineSdN: +sdN.toFixed(1),
+      preBaselineSdN,
+      preBaselineRangeN,
       prePullDipN,
+      prePullDipPctBw,
       prePullDipSec,
       onsetSec: +onsetSec.toFixed(3),
       t100Sec: +(onsetSec + 0.100).toFixed(3),
@@ -354,6 +384,202 @@ function findValidJumpFlightWindow(series, {
   return best;
 }
 
+// Finder KUN en efter-landings hvilevægt, hvis udøveren faktisk står helt stille i et fladt plateau (>= 0,45 s med SD <= 18 N og spænd <= 65 N) FØR vedkommende træder af pladen!
+function findStablePostLandingPlateauBw(series, landIdx) {
+  if (!Array.isArray(series) || landIdx < 0 || landIdx >= series.length - 25) return null;
+  const tLand = series[landIdx].t;
+  const dtEst = series.length >= 3 ? Math.max(0.001, (series[series.length - 1].t - series[0].t) / (series.length - 1)) : 0.005;
+  const winLen = Math.max(18, Math.round(0.45 / dtEst));
+  const startIdx = series.findIndex((pt, idx) => idx > landIdx && pt.t >= tLand + 0.45);
+  if (startIdx === -1 || startIdx + winLen > series.length) return null;
+
+  let bestMean = null;
+  let bestSd = Infinity;
+  const step = Math.max(2, Math.floor(winLen / 5));
+
+  for (let s = startIdx; s + winLen <= series.length; s += step) {
+    if (series[s].t > tLand + 3.2) break;
+    let sum = 0;
+    let minF = Infinity;
+    let maxF = -Infinity;
+    let aborted = false;
+    for (let k = s; k < s + winLen; k++) {
+      const f = series[k].fz;
+      if (f < 280) { aborted = true; break; }
+      sum += f;
+      if (f < minF) minF = f;
+      if (f > maxF) maxF = f;
+    }
+    if (aborted) continue;
+    const rng = maxF - minF;
+    if (rng > 65) continue;
+    const mean = sum / winLen;
+    let vSum = 0;
+    for (let k = s; k < s + winLen; k++) vSum += (series[k].fz - mean) ** 2;
+    const sd = Math.sqrt(vSum / winLen);
+    if (sd <= 18 && sd < bestSd) {
+      bestSd = sd;
+      bestMean = +mean.toFixed(1);
+    }
+  }
+  return bestMean;
+}
+
+// Finder den tomme kraftplades nul-niveau (i tilfælde af 5–35 N nul-offset drift i .acp-filen)
+function estimateUnloadedPlateOffsetN(series) {
+  if (!Array.isArray(series) || series.length < 20) return 0;
+  let minRoll = Infinity;
+  for (let i = 0; i <= series.length - 12; i += 3) {
+    let s = 0;
+    for (let k = 0; k < 12; k++) s += series[i + k].fz;
+    const m = s / 12;
+    if (m < minRoll) minRoll = m;
+  }
+  if (!Number.isFinite(minRoll) || Math.abs(minRoll) > 65) return 0;
+  return +minRoll.toFixed(2);
+}
+
+// Adaptiv detektion af udøverens ÆGTE stille kropsvægts-plateau i starten af kurven:
+// Stopper øjeblikkeligt lige før en nedadgående vægtaflastning (så de første 80 samples ALDRIG kommer til at sluge starten af dykket, når hoppet starter omkring 0,6–0,8 s!)
+function measureAdaptiveQuietBaseline(series, { unloadedZeroN = 0, maxSearchIdx = null } = {}) {
+  const n = series.length;
+  const capIdx = Math.max(12, Math.min(n - 1, maxSearchIdx ?? Math.floor(n * 0.45)));
+  const dtEst = n >= 3 ? Math.max(0.001, (series[n - 1].t - series[0].t) / (n - 1)) : 0.005;
+
+  // Start med et kort ankervindue (~0,22 s, maks. 35 samples), hvor vi finder median og støjniveau (MAD -> SD)
+  const seedLen = Math.max(10, Math.min(35, Math.round(0.22 / dtEst), Math.floor(capIdx * 0.6)));
+  const seedForces = [];
+  for (let i = 0; i < seedLen; i++) seedForces.push(series[i].fz - unloadedZeroN);
+  const sortedSeed = [...seedForces].sort((a, b) => a - b);
+  const seedMed = sortedSeed[Math.floor(sortedSeed.length / 2)] ?? 600;
+  const absDevs = seedForces.map((v) => Math.abs(v - seedMed)).sort((a, b) => a - b);
+  const mad = absDevs[Math.floor(absDevs.length / 2)] || 1.5;
+  const robustSeedSd = Math.max(2.0, mad * 1.4826);
+
+  // Udvid hvilevinduet fremad KUN så længe kraften stadig ligger fladt omkring anker-medianen (stopper straks når kurven bøjer ned i countermovement!)
+  const stayTolN = Math.min(32, Math.max(12, 3.8 * robustSeedSd));
+  let quietEndIdx = seedLen - 1;
+  while (quietEndIdx + 1 < capIdx) {
+    const fNext = series[quietEndIdx + 1].fz - unloadedZeroN;
+    const fLook = series[Math.min(capIdx, quietEndIdx + 4)].fz - unloadedZeroN;
+    if (Math.abs(fNext - seedMed) <= stayTolN && Math.abs(fLook - seedMed) <= stayTolN * 1.15) {
+      quietEndIdx++;
+    } else {
+      break;
+    }
+  }
+
+  // Skær de sidste ~30 ms (ca. 3–6 samples) før bruddet fra selve BW-gennemsnittet, så den allerførste mikrobøjning ikke trækker BW ned eller blæser SD op!
+  const safeCount = Math.max(8, quietEndIdx + 1 - Math.min(6, Math.floor((quietEndIdx + 1) * 0.15)));
+  let sum = 0;
+  let qMin = Infinity;
+  let qMax = -Infinity;
+  for (let i = 0; i < safeCount; i++) {
+    const f = series[i].fz - unloadedZeroN;
+    sum += f;
+    if (f < qMin) qMin = f;
+    if (f > qMax) qMax = f;
+  }
+  const bwNetN = sum / safeCount;
+  let vSum = 0;
+  for (let i = 0; i < safeCount; i++) {
+    const f = series[i].fz - unloadedZeroN;
+    vSum += (f - bwNetN) ** 2;
+  }
+  const bwSd = Math.sqrt(vSum / safeCount);
+  const quietDurSec = Math.max(0, +(series[safeCount - 1].t - series[0].t).toFixed(2));
+
+  return {
+    bwNetN: +bwNetN.toFixed(2),
+    bwPlotN: +(bwNetN + unloadedZeroN).toFixed(1),
+    bwSd: +bwSd.toFixed(2),
+    quietRangeN: +Math.max(0, qMax - qMin).toFixed(1),
+    quietEndIdx: safeCount - 1,
+    quietDurSec
+  };
+}
+
+// Integrerer hastighed og power KUN fra bevægelsesstart (onsetIdx, hvor v(t0) = 0 m/s!) frem til Take-off,
+// med nul-offset korrigeret kraft (fz - unloadedZeroN) og udøverens præcise hvilevægt (bwNetN).
+function buildCalibratedJumpKinematics(series, {
+  bwNetN,
+  unloadedZeroN = 0,
+  bwSd,
+  massKg,
+  onsetIdx = 0,
+  toIdx,
+  landIdx
+}) {
+  const n = series.length;
+  const intVel = new Array(n).fill(0);
+  const intPwr = new Array(n).fill(0);
+  const effMassKg = bwNetN > 200 ? bwNetN / G : Math.max(25, Number(massKg) || 60);
+  const startI = Math.max(0, Math.min(toIdx, onsetIdx));
+
+  // Før t0 står udøveren i ro: v = 0 m/s, P = 0 W (eliminerer 100 % enhver numerisk drift i ventetiden før hoppet!)
+  let v = 0;
+  for (let i = startI + 1; i < n; i++) {
+    const dt = Math.max(0, series[i].t - series[i - 1].t);
+    if (i > toIdx && i < landIdx) {
+      v -= G * dt;
+      intVel[i] = v;
+      intPwr[i] = 0;
+    } else {
+      const fCur = Math.max(0, series[i].fz - unloadedZeroN);
+      const fPrev = Math.max(0, series[i - 1].fz - unloadedZeroN);
+      if (i > landIdx && fCur < 25) {
+        v = 0;
+        intVel[i] = 0;
+        intPwr[i] = 0;
+      } else {
+        const fMid = (fCur + fPrev) * 0.5;
+        const a = (fMid - bwNetN) / effMassKg;
+        v += a * dt;
+        intVel[i] = v;
+        intPwr[i] = fCur * v;
+      }
+    }
+  }
+
+  // Ægte afsætshastighed ved Take-off (Fz -> 0) giver h_impuls = v_takeoff^2 / (2g)
+  const vTakeoff = Math.max(0, intVel[toIdx] || 0);
+  const hTakeoffImpulseCm = +(((vTakeoff ** 2) / (2 * G)) * 100).toFixed(1);
+
+  const hasNativeVel = series.slice(0, toIdx).some((p) => Math.abs(p.vel) > 0.05);
+  let nativeHasDrift = false;
+  if (hasNativeVel) {
+    const natVTo = series[toIdx]?.vel ?? 0;
+    if (bwSd < 28 && Math.abs(natVTo - vTakeoff) > 0.14) {
+      nativeHasDrift = true;
+    }
+    const preOnsetDrift = startI > 10
+      ? Math.max(...series.slice(0, startI).map((p) => Math.abs(p.vel)))
+      : 0;
+    if (preOnsetDrift > 0.10) nativeHasDrift = true;
+    const postStandPts = series.slice(landIdx + 10).filter((p) => p.fz > 300 && Math.abs((p.fz - unloadedZeroN) - bwNetN) < 40);
+    if (postStandPts.length >= 15) {
+      const avgPostNatPwr = postStandPts.reduce((s, p) => s + Math.abs(p.pwr), 0) / postStandPts.length;
+      if (avgPostNatPwr > 180) nativeHasDrift = true;
+    }
+  }
+
+  const useNative = hasNativeVel && !nativeHasDrift;
+  const velArr = useNative ? series.map((p) => p.vel) : intVel;
+  const pwrArr = useNative
+    ? series.map((p, idx) => ((idx > toIdx && idx < landIdx) || (idx > landIdx && (p.fz - unloadedZeroN) < 25) ? 0 : p.pwr))
+    : intPwr;
+
+  return {
+    velArr,
+    pwrArr,
+    intVel,
+    intPwr,
+    nativeHasDrift,
+    vTakeoff,
+    hTakeoffImpulseCm
+  };
+}
+
 export function analyzeCmjSeries(series, {
   bodyMassKg = 60,
   heightMode = "flight",
@@ -363,23 +589,9 @@ export function analyzeCmjSeries(series, {
 } = {}) {
   if (!series || series.length < 40) return null;
 
-  const quietN = Math.min(80, Math.floor(series.length * 0.2));
-  let bwSum = 0;
-  for (let i = 0; i < quietN; i++) bwSum += series[i].fz;
-  const bwForceN = bwSum / Math.max(1, quietN);
-  let varSum = 0;
-  for (let i = 0; i < quietN; i++) varSum += (series[i].fz - bwForceN) ** 2;
-  const bwSd = Math.sqrt(varSum / Math.max(1, quietN));
-
-  // Estimate unloaded baseline in case of minor zero-offset drift, then locate true takeoff -> landing window
-  let minRoll = Infinity;
-  for (let i = 0; i <= series.length - 12; i += 3) {
-    let s = 0;
-    for (let k = 0; k < 12; k++) s += series[i + k].fz;
-    const m = s / 12;
-    if (m < minRoll) minRoll = m;
-  }
-  const dynamicFlightThresh = Math.max(22, (Number.isFinite(minRoll) && minRoll > 0 && minRoll < 65 ? minRoll : 0) + 20);
+  // 1) Find pladens evt. nul-offset (i svævet / tom plade) samt Take-off -> Landing vinduet FØRST
+  const unloadedZeroN = estimateUnloadedPlateOffsetN(series);
+  const dynamicFlightThresh = Math.max(22, Math.max(0, unloadedZeroN) + 20);
   const validWin = findValidJumpFlightWindow(series, { flightThresh: dynamicFlightThresh });
 
   let toIdx, landIdx;
@@ -394,29 +606,90 @@ export function analyzeCmjSeries(series, {
   const tLanding = series[landIdx].t;
   const tFlight = Math.max(0, tLanding - tTakeoff);
 
-  const hasNativeVel = series.slice(0, toIdx).some((p) => Math.abs(p.vel) > 0.05);
-  const velArr = new Array(series.length).fill(0);
-  const pwrArr = new Array(series.length).fill(0);
-  const massKg = bwForceN > 200 ? bwForceN / G : (Number(bodyMassKg) || 60);
+  // 2) Mål adaptiv, ren kropsvægts-baseline INDEN nedadgående bevægelse begynder (aldrig forurenet af tidligt dyk!)
+  const baseInfo = measureAdaptiveQuietBaseline(series, {
+    unloadedZeroN,
+    maxSearchIdx: Math.max(12, toIdx - 15)
+  });
+  const bwNetN = baseInfo.bwNetN;
+  const bwForceN = baseInfo.bwPlotN;
+  const bwSd = baseInfo.bwSd;
+  const massKg = bwNetN > 200 ? bwNetN / G : (Number(bodyMassKg) || 60);
 
-  if (hasNativeVel) {
-    for (let i = 0; i < series.length; i++) {
-      velArr[i] = series[i].vel;
-      pwrArr[i] = series[i].pwr;
-    }
+  // 3) Find først selve afsættets krafttop (prePeakFIdx) før Take-off, og søg KUN efter for-dyk FØR krafttoppen
+  // — så det naturlige fald ned mod 0 N lige før Take-off aldrig kan kapre Start (t0) på rolige/moderate CMJ'er!
+  let prePeakFIdx = Math.max(1, baseInfo.quietEndIdx);
+  for (let i = Math.max(1, baseInfo.quietEndIdx); i < toIdx; i++) {
+    if (series[i].fz > series[prePeakFIdx].fz) prePeakFIdx = i;
+  }
+  const unweightSearchEnd = prePeakFIdx > baseInfo.quietEndIdx + 3
+    ? prePeakFIdx
+    : Math.max(baseInfo.quietEndIdx + 1, toIdx - 4);
+
+  let minUnweightIdx = Math.max(baseInfo.quietEndIdx, 1);
+  for (let i = Math.max(1, baseInfo.quietEndIdx - 4); i < unweightSearchEnd; i++) {
+    if (series[i].fz < series[minUnweightIdx].fz) minUnweightIdx = i;
+  }
+
+  let onsetSec = typeof customOnsetSec === "number" && Number.isFinite(customOnsetSec) ? customOnsetSec : null;
+  let onsetIdx = 0;
+  if (onsetSec !== null) {
+    onsetIdx = series.findIndex((p) => p.t >= onsetSec);
+    if (onsetIdx < 0) onsetIdx = 0;
   } else {
-    let v = 0;
-    for (let i = 1; i < series.length; i++) {
-      const dt = series[i].t - series[i - 1].t;
-      const a = ((series[i].fz + series[i - 1].fz) * 0.5 - bwForceN) / massKg;
-      v += a * dt;
-      velArr[i] = v;
-      pwrArr[i] = series[i].fz * v;
+    // 1. Find det sikre gennembrud under BW - max(15 N, 5 * SD)
+    const confirmDropThresh = bwForceN - Math.max(15, 5 * bwSd);
+    let k = minUnweightIdx;
+    while (k > 1 && series[k].fz < confirmDropThresh) k--;
+    // 2. Følg den glatte start på nedgangen helt op til BW - max(5 N, 1.8 * SD) (standard biomekanisk 30 ms back-search til sand bevægelsesstart!)
+    const fineOnsetThresh = bwForceN - Math.max(5, 1.8 * bwSd);
+    let backSteps = 0;
+    while (k > 1 && backSteps < 35 && series[k].fz < fineOnsetThresh && series[k - 1].fz >= series[k].fz - 1.5) {
+      k--;
+      backSteps++;
+    }
+    onsetIdx = k;
+    onsetSec = series[onsetIdx].t;
+  }
+
+  // Hvis brugeren manuelt flyttede t0 senere end det automatiske hvilevindue, opdatér ro-statistikken frem til t0 - 0,04 s
+  let preQuietSdN = baseInfo.bwSd;
+  let preQuietRangeN = baseInfo.quietRangeN;
+  let preQuietDurSec = baseInfo.quietDurSec;
+  if (customOnsetSec !== null && onsetSec >= 0.16) {
+    const qEnd = Math.max(0.08, onsetSec - 0.04);
+    const qPts = series.filter((pt) => pt.t >= 0.01 && pt.t <= qEnd);
+    if (qPts.length >= 8) {
+      let qs = 0, qMin = Infinity, qMax = -Infinity;
+      for (const pt of qPts) {
+        const fn = pt.fz - unloadedZeroN;
+        qs += fn;
+        if (fn < qMin) qMin = fn;
+        if (fn > qMax) qMax = fn;
+      }
+      const qm = qs / qPts.length;
+      let qv = 0;
+      for (const pt of qPts) qv += ((pt.fz - unloadedZeroN) - qm) ** 2;
+      preQuietSdN = +Math.sqrt(qv / qPts.length).toFixed(1);
+      preQuietRangeN = +Math.max(0, qMax - qMin).toFixed(1);
+      preQuietDurSec = +(qPts[qPts.length - 1].t - qPts[0].t).toFixed(2);
     }
   }
 
-  let vminIdx = 0;
-  for (let i = 5; i < toIdx - 3; i++) {
+  // 4) Integrér hastighed & power fra v(t0) = 0 m/s ved onsetIdx med netto-kraft (Fz - unloadedZeroN - bwNetN)
+  const kin = buildCalibratedJumpKinematics(series, {
+    bwNetN,
+    unloadedZeroN,
+    bwSd: preQuietSdN,
+    massKg,
+    onsetIdx,
+    toIdx,
+    landIdx
+  });
+  const { velArr, pwrArr, nativeHasDrift, hTakeoffImpulseCm } = kin;
+
+  let vminIdx = onsetIdx;
+  for (let i = Math.max(1, onsetIdx); i < toIdx - 2; i++) {
     if (velArr[i] < velArr[vminIdx]) vminIdx = i;
   }
 
@@ -426,21 +699,6 @@ export function analyzeCmjSeries(series, {
       vzeroIdx = i;
       break;
     }
-  }
-
-  let onsetSec = typeof customOnsetSec === "number" && Number.isFinite(customOnsetSec) ? customOnsetSec : null;
-  let onsetIdx = 0;
-  if (onsetSec !== null) {
-    onsetIdx = series.findIndex((p) => p.t >= onsetSec);
-    if (onsetIdx < 0) onsetIdx = 0;
-  } else {
-    const unweightThresh = bwForceN - Math.max(15, 5 * bwSd);
-    let k = vminIdx;
-    while (k > 1 && series[k].fz < unweightThresh) k--;
-    let guard = 0;
-    while (k > 1 && guard < 25 && velArr[k] < -0.025) { k--; guard++; }
-    onsetIdx = k;
-    onsetSec = series[onsetIdx].t;
   }
 
   const tVmin = series[vminIdx].t;
@@ -453,29 +711,56 @@ export function analyzeCmjSeries(series, {
   const timeSvaeve = +tFlight.toFixed(3);
   const ratioSvaeveTotal = +(timeSvaeve / timeTotal).toFixed(2);
 
-  let peakFIdx = onsetIdx, peakPosPIdx = onsetIdx, peakNegPIdx = onsetIdx, peakVelTo = 0;
+  let peakFIdx = onsetIdx, peakPosPIdx = onsetIdx, peakNegPIdx = onsetIdx;
   for (let i = onsetIdx; i <= toIdx; i++) {
     if (series[i].fz > series[peakFIdx].fz) peakFIdx = i;
     if (pwrArr[i] > pwrArr[peakPosPIdx]) peakPosPIdx = i;
     if (pwrArr[i] < pwrArr[peakNegPIdx]) peakNegPIdx = i;
-    if (velArr[i] > peakVelTo) peakVelTo = velArr[i];
   }
 
   const hFlightCm = +(0.5 * G * ((tFlight / 2) ** 2) * 100).toFixed(1);
-  const hImpulseCm = acp2Summary?.["Jump Height"]
+  const hImpulseCm = (acp2Summary?.["Jump Height"] && !nativeHasDrift)
     ? +acp2Summary["Jump Height"].toFixed(1)
-    : +(((peakVelTo ** 2) / (2 * G)) * 100).toFixed(1);
+    : hTakeoffImpulseCm;
 
   const jumpHeightCm = heightMode === "acp2" ? hImpulseCm : hFlightCm;
-  const maxForceN = Math.round(acp2Summary?.["Max Force"] ?? series[peakFIdx].fz);
-  const maxPosPowerW = Math.round(acp2Summary?.["Max +Power"] ?? pwrArr[peakPosPIdx]);
-  const maxNegPowerW = Math.round(acp2Summary?.["Max -Power"] ?? pwrArr[peakNegPIdx]);
+  const maxForceN = Math.round(acp2Summary?.["Max Force"] ?? (series[peakFIdx].fz - unloadedZeroN));
+  const maxPosPowerW = Math.round((acp2Summary?.["Max +Power"] && !nativeHasDrift) ? acp2Summary["Max +Power"] : pwrArr[peakPosPIdx]);
+  const maxNegPowerW = Math.round((acp2Summary?.["Max -Power"] && !nativeHasDrift) ? acp2Summary["Max -Power"] : pwrArr[peakNegPIdx]);
+
+  const hIntegratedImpCm = hTakeoffImpulseCm;
+  const refImpulseCm = hImpulseCm > 0 ? hImpulseCm : hIntegratedImpCm;
+  const tuckDiffCm = (hFlightCm > 0 && refImpulseCm > 0) ? +(hFlightCm - refImpulseCm).toFixed(1) : 0;
+
+  // Mål kun vægtaflastnings-dykket FØR selve krafttoppen (peakFIdx) — aldrig det naturlige fald ned mod 0 N lige før Take-off!
+  let minUnweightFz = bwForceN;
+  const cmjSearchStart = Math.max(0, Math.min(onsetIdx, peakFIdx - 140));
+  const cmjSearchEnd = Math.max(cmjSearchStart + 1, peakFIdx);
+  for (let i = cmjSearchStart; i < cmjSearchEnd; i++) {
+    if (series[i].fz < minUnweightFz) minUnweightFz = series[i].fz;
+  }
+  const cmjUnweightDipN = Math.max(0, +(bwForceN - minUnweightFz).toFixed(1));
+  const cmjRefBwN = bwNetN > 250 ? bwNetN : (Number(bodyMassKg) || 60) * G;
+  const cmjUnweightDipPctBw = cmjUnweightDipN > 0 ? +((cmjUnweightDipN / cmjRefBwN) * 100).toFixed(1) : 0;
+
+  const postLandPlateBw = findStablePostLandingPlateauBw(series, landIdx);
+  const postLandBwN = postLandPlateBw !== null ? +(postLandPlateBw - unloadedZeroN).toFixed(1) : null;
 
   const p = metricPrefix;
   return {
     kind: "cmj",
     markers: {
       bwForceN: +bwForceN.toFixed(1),
+      bwNetN: +bwNetN.toFixed(1),
+      unloadedZeroN,
+      bwSdN: +bwSd.toFixed(1),
+      preQuietSdN: +preQuietSdN.toFixed(1),
+      preQuietRangeN,
+      preQuietDurSec,
+      nativeHasDrift,
+      cmjUnweightDipN,
+      cmjUnweightDipPctBw,
+      postLandBwN,
       onsetSec: +onsetSec.toFixed(3),
       vminSec: +tVmin.toFixed(3),
       vzeroSec: +tVzero.toFixed(3),
@@ -488,7 +773,9 @@ export function analyzeCmjSeries(series, {
       peakNegPowerSec: +series[peakNegPIdx].t.toFixed(3),
       peakNegPowerW: Math.round(pwrArr[peakNegPIdx]),
       hFlightCm,
-      hImpulseCm
+      hImpulseCm,
+      hIntegratedImpCm,
+      tuckDiffCm
     },
     metrics: {
       [`${p}_height`]: jumpHeightCm,
@@ -501,7 +788,9 @@ export function analyzeCmjSeries(series, {
       [`${p}_max_force_n`]: maxForceN,
       [`${p}_max_pos_power`]: maxPosPowerW,
       [`${p}_max_neg_power`]: maxNegPowerW
-    }
+    },
+    calPwrArr: pwrArr,
+    calVelArr: velArr
   };
 }
 
@@ -514,23 +803,8 @@ export function analyzeSjSeries(series, {
 } = {}) {
   if (!series || series.length < 40) return null;
 
-  const quietN = Math.min(80, Math.floor(series.length * 0.2));
-  let bwSum = 0;
-  for (let i = 0; i < quietN; i++) bwSum += series[i].fz;
-  const bwForceN = bwSum / Math.max(1, quietN);
-  let varSum = 0;
-  for (let i = 0; i < quietN; i++) varSum += (series[i].fz - bwForceN) ** 2;
-  const bwSd = Math.sqrt(varSum / Math.max(1, quietN));
-
-  // Estimate unloaded baseline in case of minor zero-offset drift, then locate true takeoff -> landing window
-  let minRoll = Infinity;
-  for (let i = 0; i <= series.length - 12; i += 3) {
-    let s = 0;
-    for (let k = 0; k < 12; k++) s += series[i + k].fz;
-    const m = s / 12;
-    if (m < minRoll) minRoll = m;
-  }
-  const dynamicFlightThresh = Math.max(22, (Number.isFinite(minRoll) && minRoll > 0 && minRoll < 65 ? minRoll : 0) + 20);
+  const unloadedZeroN = estimateUnloadedPlateOffsetN(series);
+  const dynamicFlightThresh = Math.max(22, Math.max(0, unloadedZeroN) + 20);
   const validWin = findValidJumpFlightWindow(series, { flightThresh: dynamicFlightThresh });
 
   let toIdx, landIdx;
@@ -545,23 +819,14 @@ export function analyzeSjSeries(series, {
   const tLanding = series[landIdx].t;
   const tFlight = Math.max(0, tLanding - tTakeoff);
 
-  const hasNativeVel = series.slice(0, toIdx).some((p) => Math.abs(p.vel) > 0.05);
-  const velArr = new Array(series.length).fill(0);
-  const pwrArr = new Array(series.length).fill(0);
-  const massKg = bwForceN > 200 ? bwForceN / G : (Number(bodyMassKg) || 60);
-
-  if (hasNativeVel) {
-    for (let i = 0; i < series.length; i++) { velArr[i] = series[i].vel; pwrArr[i] = series[i].pwr; }
-  } else {
-    let v = 0;
-    for (let i = 1; i < series.length; i++) {
-      const dt = series[i].t - series[i - 1].t;
-      const a = ((series[i].fz + series[i - 1].fz) * 0.5 - bwForceN) / massKg;
-      v += a * dt;
-      velArr[i] = v;
-      pwrArr[i] = series[i].fz * v;
-    }
-  }
+  const baseInfo = measureAdaptiveQuietBaseline(series, {
+    unloadedZeroN,
+    maxSearchIdx: Math.max(12, toIdx - 12)
+  });
+  const bwNetN = baseInfo.bwNetN;
+  const bwForceN = baseInfo.bwPlotN;
+  const bwSd = baseInfo.bwSd;
+  const massKg = bwNetN > 200 ? bwNetN / G : (Number(bodyMassKg) || 60);
 
   // Peak force before takeoff
   let peakFIdx = 0;
@@ -569,31 +834,70 @@ export function analyzeSjSeries(series, {
     if (series[i].fz > series[peakFIdx].fz) peakFIdx = i;
   }
 
-  // Concentric push-off onset: walk backwards from peakFIdx until Fz drops back to BW + max(18N, 5*SD)
+  // Concentric push-off onset: walk backwards across the entire continuous push-off above BW (handles bimodal peaks cleanly!)
   let onsetSec = typeof customOnsetSec === "number" && Number.isFinite(customOnsetSec) ? customOnsetSec : null;
   let onsetIdx = 0;
   if (onsetSec !== null) {
     onsetIdx = Math.max(0, series.findIndex((p) => p.t >= onsetSec));
   } else {
-    const pushThresh = bwForceN + Math.max(18, 5 * bwSd);
+    const finePushThresh = bwForceN + Math.max(12, 3.0 * bwSd);
     let k = peakFIdx;
-    while (k > 1 && series[k].fz > pushThresh) k--;
+    while (k > 1 && series[k].fz > bwForceN + 8) k--;
+    while (k < peakFIdx && series[k].fz < finePushThresh) k++;
+    if (k > 1 && series[k].fz >= finePushThresh) k--;
     onsetIdx = k;
     onsetSec = series[onsetIdx].t;
   }
 
-  // Detect any unwanted pre-jump countermovement dip > 5% BW
+  // Detektér uønsket countermovement-dyk før afsæt skaleret til kropsvægt (🟡 >= 4,5 % KV / 28 N · 🔴 >= 10 % KV / 75 N)
+  const refSjBwN = bwNetN > 250 ? bwNetN : (Number(bodyMassKg) || 60) * G;
   let minPreF = bwForceN;
-  for (let i = Math.max(0, onsetIdx - 40); i <= onsetIdx; i++) {
-    if (series[i].fz < minPreF) minPreF = series[i].fz;
+  let minPreIdx = onsetIdx;
+  const dipLookbackStart = series.findIndex((p) => p.t >= Math.max(0.02, onsetSec - 0.55));
+  const dipFromIdx = dipLookbackStart >= 0 ? dipLookbackStart : Math.max(0, onsetIdx - 110);
+  for (let i = dipFromIdx; i <= onsetIdx; i++) {
+    if (series[i].fz < minPreF) {
+      minPreF = series[i].fz;
+      minPreIdx = i;
+    }
   }
   const sjDipN = Math.max(0, +(bwForceN - minPreF).toFixed(1));
-  const hadDipWarning = sjDipN > Math.max(35, bwForceN * 0.06);
+  const sjDipPctBw = sjDipN > 0 ? +((sjDipN / refSjBwN) * 100).toFixed(1) : 0;
+  const hadDipWarning = sjDipN >= Math.max(28, refSjBwN * 0.045);
+  const hadCriticalDip = sjDipN >= Math.max(75, refSjBwN * 0.10);
 
-  let peakPosPIdx = onsetIdx, peakVelTo = 0;
+  // For impuls-integration på et SJ med uønsket for-dyk skal v=0 starte FØR dykket, så dykkets bremseimpuls medregnes fysisk korrekt
+  let kinStartIdx = onsetIdx;
+  if (sjDipN >= 15 && minPreIdx < onsetIdx) {
+    let dIdx = minPreIdx;
+    while (dIdx > 1 && series[dIdx].fz < bwForceN - 5) dIdx--;
+    kinStartIdx = dIdx;
+  }
+
+  const kin = buildCalibratedJumpKinematics(series, {
+    bwNetN,
+    unloadedZeroN,
+    bwSd,
+    massKg,
+    onsetIdx: kinStartIdx,
+    toIdx,
+    landIdx
+  });
+  const { velArr, pwrArr, nativeHasDrift, hTakeoffImpulseCm } = kin;
+
+  let preHoldSdN = +bwSd.toFixed(1);
+  if (kinStartIdx > 14) {
+    const holdSlice = series.slice(Math.max(0, kinStartIdx - 65), Math.max(4, kinStartIdx - 6));
+    if (holdSlice.length >= 8) {
+      const hm = holdSlice.reduce((s, x) => s + x.fz, 0) / holdSlice.length;
+      const hv = holdSlice.reduce((s, x) => s + (x.fz - hm) ** 2, 0) / holdSlice.length;
+      preHoldSdN = +Math.sqrt(hv).toFixed(1);
+    }
+  }
+
+  let peakPosPIdx = onsetIdx;
   for (let i = onsetIdx; i <= toIdx; i++) {
     if (pwrArr[i] > pwrArr[peakPosPIdx]) peakPosPIdx = i;
-    if (velArr[i] > peakVelTo) peakVelTo = velArr[i];
   }
 
   const timeCon = Math.max(0.01, +(tTakeoff - onsetSec).toFixed(3));
@@ -601,18 +905,23 @@ export function analyzeSjSeries(series, {
   const ratioSvaeveCon = +(timeSvaeve / timeCon).toFixed(2);
 
   const hFlightCm = +(0.5 * G * ((tFlight / 2) ** 2) * 100).toFixed(1);
-  const hImpulseCm = acp2Summary?.["Jump Height"]
+  const hImpulseCm = (acp2Summary?.["Jump Height"] && !nativeHasDrift)
     ? +acp2Summary["Jump Height"].toFixed(1)
-    : +(((peakVelTo ** 2) / (2 * G)) * 100).toFixed(1);
+    : hTakeoffImpulseCm;
+  const tuckDiffCm = (hFlightCm > 0 && hImpulseCm > 0) ? +(hFlightCm - hImpulseCm).toFixed(1) : 0;
 
   const jumpHeightCm = heightMode === "acp2" ? hImpulseCm : hFlightCm;
-  const maxForceN = Math.round(acp2Summary?.["Max Force"] ?? series[peakFIdx].fz);
-  const maxPosPowerW = Math.round(acp2Summary?.["Max +Power"] ?? pwrArr[peakPosPIdx]);
+  const maxForceN = Math.round(acp2Summary?.["Max Force"] ?? (series[peakFIdx].fz - unloadedZeroN));
+  const maxPosPowerW = Math.round((acp2Summary?.["Max +Power"] && !nativeHasDrift) ? acp2Summary["Max +Power"] : pwrArr[peakPosPIdx]);
 
   return {
     kind: "sj",
     markers: {
       bwForceN: +bwForceN.toFixed(1),
+      bwNetN: +bwNetN.toFixed(1),
+      unloadedZeroN,
+      bwSdN: +bwSd.toFixed(1),
+      preHoldSdN,
       onsetSec: +onsetSec.toFixed(3),
       takeoffSec: +tTakeoff.toFixed(3),
       landingSec: +tLanding.toFixed(3),
@@ -621,9 +930,12 @@ export function analyzeSjSeries(series, {
       peakPosPowerSec: +series[peakPosPIdx].t.toFixed(3),
       peakPosPowerW: Math.round(pwrArr[peakPosPIdx]),
       hadDipWarning,
+      hadCriticalDip,
       sjDipN,
+      sjDipPctBw,
       hFlightCm,
-      hImpulseCm
+      hImpulseCm,
+      tuckDiffCm
     },
     metrics: {
       sj_fp_height: jumpHeightCm,
@@ -632,7 +944,9 @@ export function analyzeSjSeries(series, {
       sj_fp_flight_con_ratio: ratioSvaeveCon,
       sj_fp_max_force_n: maxForceN,
       sj_fp_max_pos_power: maxPosPowerW
-    }
+    },
+    calPwrArr: pwrArr,
+    calVelArr: velArr
   };
 }
 
@@ -726,7 +1040,8 @@ export function analyzeDjSeries(series, {
       peakNegPowerSec: +series[peakNegPIdx].t.toFixed(3),
       peakNegPowerW: Math.round(series[peakNegPIdx].pwr),
       hFlightCm,
-      hAcp2Cm
+      hAcp2Cm,
+      hasCompleteLanding: Boolean(landIdx < series.length - 2 && timeSvaeve >= 0.08)
     },
     metrics: {
       dj_height: jumpHeightCm,
@@ -739,6 +1054,302 @@ export function analyzeDjSeries(series, {
       dj_max_neg_power: maxNegPowerW
     }
   };
+}
+
+function fmtQDa(v, dec = 1) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+  return Number(v).toFixed(dec).replace(".", ",");
+}
+
+/**
+ * Fælles biomekanisk kvalitetsmotor for alle kraftplatform-forsøg (IMTP, CMJ, Abalakov, Squat Jump & Drop Jump).
+ * Bruges ensartet på tværs af ★ Bedst-udvælgelse, 📈 Kraft-analyse, 📊 Data & Tests, ⚖️ Live-styring og 🔬 Udstyr/QC.
+ */
+export function diagnoseForceTrialQuality(trial, analysis = null, { moduleId = "", bodyMassKg = 60 } = {}) {
+  const issues = [];
+  if (!trial && !analysis) {
+    return { status: "clean", hasCritical: false, hasWarn: false, issues };
+  }
+  const mk = analysis?.markers || trial?.markers || {};
+  const m = analysis?.metrics || trial?.metrics || {};
+  const kind = analysis?.kind || trial?.kind || (moduleId === "imtp" ? "imtp" : moduleId === "sj_force" ? "sj" : moduleId === "dj_force" ? "dj" : "cmj");
+  const bwKg = Number(bodyMassKg) || Number(trial?.bodyMassKg) || 60;
+  const refBwN = Math.max(380, bwKg * G);
+  const push = (severity, code, text, shortBadge = "") => issues.push({ severity, code, text, shortBadge });
+
+  if (kind === "imtp" || moduleId === "imtp") {
+    const maxN = m.imtp_max_force_n;
+    const rfd100 = m.imtp_rfd_100;
+    const rfd250 = m.imtp_rfd_250;
+    if (typeof maxN === "number" && maxN > 0) {
+      if ((typeof rfd100 === "number" && rfd100 <= 0) || (typeof rfd250 === "number" && rfd250 <= 0)) {
+        push(
+          "critical",
+          "imtp_zero_rfd",
+          `RFD er 0 N/s ved t0 = ${fmtQDa(mk.onsetSec, 3)}s — klik på kurven lige før den stejle kraftstigning for at sætte startstregen (t0)`,
+          "RFD = 0 N/s"
+        );
+      } else {
+        if (typeof mk.onsetSec === "number" && mk.onsetSec <= 0.05) {
+          push(
+            "warn",
+            "imtp_early_t0",
+            `Startstreg t0 ligger helt i starten (${fmtQDa(mk.onsetSec, 3)}s) — optagelsen mangler rolig hvile-baseline før træk-start`,
+            "Kort baseline"
+          );
+        }
+        if (typeof rfd100 === "number" && rfd100 > 0 && rfd100 < 550 && maxN > 1000) {
+          push(
+            "warn",
+            "imtp_low_rfd",
+            `Lav RFD 0–100 ms (${fmtQDa(rfd100, 0)} N/s) ift. Max Force — t0 (${fmtQDa(mk.onsetSec, 3)}s) står muligvis lidt for tidligt før selve rykket`,
+            "Tidlig t0"
+          );
+        }
+        if (typeof rfd100 === "number" && rfd100 > 18000) {
+          push(
+            "warn",
+            "imtp_spike_rfd",
+            `Usædvanlig høj RFD 0–100 ms (${fmtQDa(rfd100, 0)} N/s) — tjek for slæk/stød i stangen ved t0`,
+            "Ryk i stang"
+          );
+        }
+      }
+
+      // 1) Kropsvægt-skaleret countermovement-dyk før t0 (🟡 >= max(30 N, 4,5 % KV) · 🔴 >= max(95 N, 12,5 % KV))
+      const dipN = typeof mk.prePullDipN === "number" ? mk.prePullDipN : 0;
+      const dipPct = typeof mk.prePullDipPctBw === "number" && mk.prePullDipPctBw > 0
+        ? mk.prePullDipPctBw
+        : (dipN > 0 ? +((dipN / refBwN) * 100).toFixed(1) : 0);
+      const dipSec = mk.prePullDipSec ?? null;
+      const warnDipN = Math.max(30, refBwN * 0.045);
+      const critDipN = Math.max(95, refBwN * 0.125);
+
+      if (dipN >= critDipN) {
+        push(
+          "critical",
+          "imtp_crit_dip",
+          `Kraftigt countermovement-dyk før træk-start: -${fmtQDa(dipN, 0)} N (${fmtQDa(dipPct, 1)} % af KV)${dipSec !== null ? ` ved ${fmtQDa(dipSec, 2)}s` : ""} før t0 (${fmtQDa(mk.onsetSec, 2)}s) — giver kunstigt tilløb og ugyldiggør RFD`,
+          `Dyk -${fmtQDa(dipN, 0)} N`
+        );
+      } else if (dipN >= warnDipN) {
+        push(
+          "warn",
+          "imtp_warn_dip",
+          `Let nedadgående bevægelse før træk-start: -${fmtQDa(dipN, 0)} N (${fmtQDa(dipPct, 1)} % af KV)${dipSec !== null ? ` ved ${fmtQDa(dipSec, 2)}s` : ""} før t0 (${fmtQDa(mk.onsetSec, 2)}s) — Max Force er valid, men tidlig RFD kan være let påvirket`,
+          `Let dyk -${fmtQDa(dipN, 0)} N`
+        );
+      }
+
+      // 2) Ro / stabilitet i forspændingen FØR et evt. dyk / træk-start (fanger vip/pump som i Forsøg #2)
+      const preSd = typeof mk.preBaselineSdN === "number" ? mk.preBaselineSdN : (typeof mk.baselineSdN === "number" ? mk.baselineSdN : 0);
+      const preRng = typeof mk.preBaselineRangeN === "number" ? mk.preBaselineRangeN : 0;
+      if ((typeof mk.onsetSec !== "number" || mk.onsetSec >= 0.18) && (preSd >= 22 || preRng >= 85)) {
+        if (preSd >= 45 || preRng >= 165) {
+          push(
+            "critical",
+            "imtp_crit_baseline",
+            `Ustabil baseline før træk-start (SD ${fmtQDa(preSd, 0)} N${preRng > 0 ? ` · udsving ${fmtQDa(preRng, 0)} N` : ""}) — udøveren stod ikke stille i forspændingen (krav: ≥ 1 s ro inden start)`,
+            `Urolig start (SD ${fmtQDa(preSd, 0)} N)`
+          );
+        } else {
+          push(
+            "warn",
+            "imtp_warn_baseline",
+            `Urolig forspænding før træk-start (SD ${fmtQDa(preSd, 0)} N${preRng > 0 ? ` · udsving ${fmtQDa(preRng, 0)} N` : ""}) — tjek at udøveren holdt jævn spænding inden rykket`,
+            `Urolig baseline`
+          );
+        }
+      }
+    }
+  } else if (kind === "cmj") {
+    const tTot = m.cmj_fp_time_total ?? m.abalakov_fp_time_total;
+    const rat = m.cmj_fp_flight_total_ratio ?? m.abalakov_fp_flight_total_ratio;
+    const pwr = m.cmj_fp_max_pos_power ?? m.abalakov_fp_max_pos_power;
+
+    if (typeof tTot === "number" && (tTot < 0.30 || tTot > 1.50)) {
+      push("critical", "cmj_phase_time", `Usædvanlig afsætstid (${fmtQDa(tTot, 2)}s) — klik på kurven før vægtaflastningen for at justere t0`, "Fase-tid");
+    }
+    if (typeof rat === "number" && rat > 1.35) {
+      push("critical", "cmj_ratio", `Svæv/afsæt-ratio (${fmtQDa(rat, 2)}) uden for normal — t0 ligger sandsynligvis for sent i afsættet`, "Skæv t0");
+    }
+    if (typeof pwr === "number" && pwr <= 500) {
+      push("critical", "cmj_no_power", `Manglende positiv power (${fmtQDa(pwr, 0)} W) på kurven`, "Mangler power");
+    }
+
+    const qSd = typeof mk.preQuietSdN === "number" ? mk.preQuietSdN : (typeof mk.bwSdN === "number" ? mk.bwSdN : 0);
+    const qRng = typeof mk.preQuietRangeN === "number" ? mk.preQuietRangeN : 0;
+    if ((typeof mk.onsetSec !== "number" || mk.onsetSec >= 0.16) && (qSd >= 24 || (qSd >= 18 && qRng >= 115))) {
+      if (qSd >= 50 || qRng >= 200) {
+        push(
+          "critical",
+          "cmj_crit_baseline",
+          `Ustabil kropsvægts-baseline før afsæt (SD ${fmtQDa(qSd, 0)} N) — uro ved start forvrænger hastigheds- og power-beregningen`,
+          `Ustabil BW (SD ${fmtQDa(qSd, 0)} N)`
+        );
+      } else {
+        push(
+          "warn",
+          "cmj_warn_baseline",
+          `Let uro på platformen før afsæt (SD ${fmtQDa(qSd, 0)} N) — kontrollér at udøveren stod stille inden hoppet`,
+          "Let uro ved start"
+        );
+      }
+    }
+
+    // Optrukne ben i landing (tucking): Svævetids-højde markant højere end Impuls-højde fra selve afsættet
+    const hFl = mk.hFlightCm;
+    const hImp = mk.hImpulseCm ?? mk.hIntegratedImpCm;
+    if (qSd < 45 && typeof hFl === "number" && typeof hImp === "number" && hFl > 8 && hImp > 5) {
+      const diffCm = +(hFl - hImp).toFixed(1);
+      if (diffCm >= 8.5) {
+        push(
+          "critical",
+          "cmj_crit_tuck",
+          `Stor forskel ml. svævetid (${fmtQDa(hFl, 1)} cm) og afsætsimpuls (${fmtQDa(hImp, 1)} cm, +${fmtQDa(diffCm, 1)} cm) — kraftigt optrukne knæ i landing (tucking) eller skæv baseline`,
+          `Tucking +${fmtQDa(diffCm, 1)} cm`
+        );
+      } else if (diffCm >= 4.2) {
+        push(
+          "warn",
+          "cmj_warn_tuck",
+          `Mulig optrukne ben i landing (tucking): Svævetids-højde (${fmtQDa(hFl, 1)} cm) er +${fmtQDa(diffCm, 1)} cm højere end impuls-højde fra afsættet (${fmtQDa(hImp, 1)} cm)`,
+          `Tucking +${fmtQDa(diffCm, 1)} cm`
+        );
+      } else if (diffCm <= -6.0) {
+        const rockSolidStart = (typeof mk.preQuietDurSec === "number" && mk.preQuietDurSec >= 0.45 && qSd <= 14);
+        const hasTruePostMismatch = !rockSolidStart &&
+          typeof mk.postLandBwN === "number" &&
+          typeof (mk.bwNetN ?? mk.bwForceN) === "number" &&
+          Math.abs(mk.postLandBwN - (mk.bwNetN ?? mk.bwForceN)) >= 60;
+        const postBwHint = hasTruePostMismatch
+          ? ` (start-BW ${fmtQDa(mk.bwForceN, 0)} N afviger fra stabil hvile efter landing ${fmtQDa(mk.postLandBwN, 0)} N — udøveren var i bevægelse da optagelsen startede)`
+          : " — svævetids-højden er mere pålidelig på denne kurve";
+        push(
+          "warn",
+          "cmj_imp_drift",
+          `Impuls-højde (${fmtQDa(hImp, 1)} cm) overstiger svævetids-højde (${fmtQDa(hFl, 1)} cm)${postBwHint}`,
+          "Impuls/svæv afviger"
+        );
+      }
+    }
+
+    // Fanger forveksling mellem CMJ og Squat Jump: hvis der næsten intet vægtaflastnings-dyk er (< 5,5 % KV), ligner kurven et statisk Squat Jump!
+    const cmjDipPct = typeof mk.cmjUnweightDipPctBw === "number" ? mk.cmjUnweightDipPctBw : null;
+    const cmjDipN = typeof mk.cmjUnweightDipN === "number" ? mk.cmjUnweightDipN : null;
+    if (cmjDipPct !== null && cmjDipPct < 5.5 && (m.cmj_fp_height > 8 || m.abalakov_fp_height > 8)) {
+      push(
+        "warn",
+        "cmj_looks_like_sj",
+        `Næsten intet for-dyk registreret (-${fmtQDa(cmjDipN, 0)} N / ${fmtQDa(cmjDipPct, 1)} % af KV) — kurven ligner et statisk Squat Jump (tjek om CMJ og SJ er byttet rundt i testen)`,
+        "Ligner Squat Jump"
+      );
+    }
+  } else if (kind === "sj") {
+    const sjBw = (typeof mk.bwForceN === "number" && mk.bwForceN > 250) ? mk.bwForceN : refBwN;
+    const sjDip = typeof mk.sjDipN === "number" ? mk.sjDipN : 0;
+    const sjPct = typeof mk.sjDipPctBw === "number" && mk.sjDipPctBw > 0
+      ? mk.sjDipPctBw
+      : (sjDip > 0 ? +((sjDip / sjBw) * 100).toFixed(1) : 0);
+    const isCritSjDip = mk.hadCriticalDip || sjDip >= Math.max(75, sjBw * 0.10);
+    const isWarnSjDip = mk.hadDipWarning || sjDip >= Math.max(28, sjBw * 0.045);
+
+    if (isCritSjDip) {
+      push(
+        "critical",
+        "sj_crit_dip",
+        `Ugyldigt Squat Jump: Countermovement-dyk på -${fmtQDa(sjDip, 0)} N (${fmtQDa(sjPct, 1)} % af KV) før afsæt — udført som CMJ frem for statisk SJ`,
+        `CMJ-dyk -${fmtQDa(sjDip, 0)} N`
+      );
+    } else if (isWarnSjDip) {
+      push(
+        "warn",
+        "sj_warn_dip",
+        `Let for-dyk på Squat Jump (-${fmtQDa(sjDip, 0)} N / ${fmtQDa(sjPct, 1)} % af KV) før afsæt — bør startes helt roligt fra bundposition`,
+        `Let dyk -${fmtQDa(sjDip, 0)} N`
+      );
+    }
+
+    if (!isCritSjDip && ((typeof mk.preHoldSdN === "number" && mk.preHoldSdN >= 40) || (typeof mk.onsetSec === "number" && mk.onsetSec < 0.15))) {
+      push(
+        "warn",
+        "sj_unsteady_hold",
+        `Manglende ro i bundposition før Squat Jump (${typeof mk.onsetSec === "number" && mk.onsetSec < 0.15 ? `t0 = ${fmtQDa(mk.onsetSec, 2)}s` : `SD ${fmtQDa(mk.preHoldSdN, 0)} N`}) — hold 2–3 sek. stille pause i squat før hop`,
+        "Kort/urolig bund"
+      );
+    }
+
+    const hFl = mk.hFlightCm;
+    const hImp = mk.hImpulseCm;
+    if (typeof hFl === "number" && typeof hImp === "number" && hFl > 8 && hImp > 5) {
+      const diffCm = +(hFl - hImp).toFixed(1);
+      if (diffCm >= 8.5) {
+        push("critical", "sj_crit_tuck", `Stor forskel ml. svævetid (${fmtQDa(hFl, 1)} cm) og afsætsimpuls (${fmtQDa(hImp, 1)} cm, +${fmtQDa(diffCm, 1)} cm) — kraftigt optrukne ben i landing`, `Tucking +${fmtQDa(diffCm, 1)} cm`);
+      } else if (diffCm >= 4.2) {
+        push("warn", "sj_warn_tuck", `Mulig optrukne ben i landing: Svævetids-højde (${fmtQDa(hFl, 1)} cm) er +${fmtQDa(diffCm, 1)} cm højere end impuls-højde (${fmtQDa(hImp, 1)} cm)`, `Tucking +${fmtQDa(diffCm, 1)} cm`);
+      }
+    }
+  } else if (kind === "dj") {
+    if (mk.hasCompleteLanding === false) {
+      push("critical", "dj_no_landing", `Landing efter Drop Jump blev ikke registreret inden optagelsen sluttede`, "Mangler landing");
+    }
+    const ct = m.dj_contact_time;
+    if (typeof ct === "number") {
+      if (ct < 0.11) {
+        push("critical", "dj_short_ct", `Urealistisk kort DJ kontakttid (${fmtQDa(ct, 2)}s < 0,11s) — sandsynligvis fejlregistrering`, `CT ${fmtQDa(ct, 2)}s`);
+      } else if (ct > 0.50) {
+        push("critical", "dj_slow_crit_ct", `For lang DJ kontakttid (${fmtQDa(ct, 2)}s > 0,50s) — ikke et reaktivt drop jump`, `Lang CT ${fmtQDa(ct, 2)}s`);
+      } else if (ct > 0.25) {
+        push("warn", "dj_slow_ssc", `Langsom kontakttid på Drop Jump (${fmtQDa(ct, 2)}s > 0,25s) — langsom SSC / blødt afsæt frem for hurtigt reaktivt spring`, `Langsom SSC (${fmtQDa(ct, 2)}s)`);
+      }
+    }
+    if (typeof m.dj_height === "number" && (m.dj_height < 10 || m.dj_height > 60)) {
+      push(m.dj_height < 8 || m.dj_height > 68 ? "critical" : "warn", "dj_height_range", `Usædvanlig Drop Jump højde (${fmtQDa(m.dj_height, 1)} cm)`, `${fmtQDa(m.dj_height, 1)} cm`);
+    }
+  }
+
+  const hasCritical = issues.some((x) => x.severity === "critical");
+  const hasWarn = issues.some((x) => x.severity === "warn");
+  const status = hasCritical ? "critical" : hasWarn ? "warn" : "clean";
+  return { status, hasCritical, hasWarn, issues };
+}
+
+/**
+ * Kvalitets-vægtet ★ Bedst-udvælgelse:
+ * Et forsøg med en 🔴 kritisk protokolfejl (f.eks. stort countermovement-tilløb i IMTP/SJ eller ødelagt baseline)
+ * kan ALDRIG automatisk stjæle ★ Bedst fra et teknisk gyldigt forsøg (🟢 eller 🟡).
+ */
+export function pickBestForceTrial(trials = [], { primKey = "cmj_fp_height", dir = "higher" } = {}) {
+  if (!Array.isArray(trials) || !trials.length) {
+    return { bestTrial: null, skippedHigherCriticalIds: [] };
+  }
+  const isBetter = (vCand, vRef) => (dir === "lower" ? vCand < vRef : vCand > vRef);
+  const finiteTrials = trials.filter((tr) => Number.isFinite(Number(tr?.metrics?.[primKey])));
+  if (!finiteTrials.length) {
+    return { bestTrial: trials[0], skippedHigherCriticalIds: [] };
+  }
+
+  const validPool = finiteTrials.filter((tr) => !tr?.quality?.hasCritical);
+  const candidatePool = validPool.length > 0 ? validPool : finiteTrials;
+
+  let bestTrial = candidatePool[0];
+  for (const tr of candidatePool) {
+    const vCur = Number(tr.metrics?.[primKey]);
+    const vBest = Number(bestTrial.metrics?.[primKey]);
+    if (isBetter(vCur, vBest)) bestTrial = tr;
+  }
+
+  const skippedHigherCriticalIds = [];
+  if (validPool.length > 0 && bestTrial) {
+    const bestVal = Number(bestTrial.metrics?.[primKey]);
+    for (const tr of finiteTrials) {
+      if (tr?.quality?.hasCritical && isBetter(Number(tr.metrics?.[primKey]), bestVal)) {
+        skippedHigherCriticalIds.push(tr.id);
+      }
+    }
+  }
+
+  return { bestTrial, skippedHigherCriticalIds };
 }
 
 export function analyzeForceTrial(trial, { bodyMassKg = 60, heightMode = "flight", addBodyWeight = false, moduleId = "" } = {}) {

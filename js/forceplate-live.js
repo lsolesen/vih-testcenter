@@ -1,12 +1,12 @@
 // js/forceplate-live.js — Kraftplatform Live-vindue & Resultat-iPad Scoreboard (v13)
 // Styrer kraftplatform-tests simpelt fra PC'en (vælg person -> åbn .acp-fil -> se kurve med streger + scoreboard)
 // og synkroniserer live til en Resultat-iPad ved platformen, hvor udøveren kan vælge sig selv, rette vægt/højde, se sit seneste resultat & kurve samt se køen af næste løftere!
-import { generateQrSvg } from "./qr-svg.js?v=51";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=51";
-import { getModuleById, recomputeTestSessionMetrics, recordTrialTombstone, recordClearedMetricStamp, uid } from "./storage.js?v=51";
-import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=51";
-import { renderForceCurveSvg } from "./charts-svg.js?v=51";
-import { LIVE_COLLECTION } from "./ipad-helper.js?v=51";
+import { generateQrSvg } from "./qr-svg.js?v=69";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=69";
+import { getModuleById, recomputeTestSessionMetrics, recordTrialTombstone, recordClearedMetricStamp, uid } from "./storage.js?v=69";
+import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=69";
+import { renderForceCurveSvg } from "./charts-svg.js?v=69";
+import { LIVE_COLLECTION } from "./ipad-helper.js?v=69";
 
 const FP_SESSIONS_KEY = "force_fp_live_sessions_v1";
 const PUBLIC_BASE_URL_KEY = "force_ipad_public_base_url";
@@ -626,9 +626,12 @@ export function openForcePlateLiveArena({
                   ${trials.length ? trials.map((tr, i) => {
                     const v = tr.metrics?.[primKey];
                     const isB = tr.id === bestId;
+                    const qRes = tr.quality || diagnoseForceTrialQuality(tr, null, { moduleId, bodyMassKg: Number(curTest?.weightKg) || 60 });
+                    const qDot = qRes?.hasCritical ? " 🔴" : qRes?.hasWarn ? " 🟡" : " 🟢";
+                    const qTip = (qRes?.issues || []).map((x) => x.text).join(" | ");
                     return `
-                      <span class="trial-pill ${isB ? "is-best" : ""} ${tr.id === activeTrial?.id ? "is-selected" : ""}" data-fppicktr="${esc(tr.id)}">
-                        <span>#${i + 1}${isB ? " ★" : ""}: ${v !== undefined ? `${fmtDa(v, primDec)} ${primUnit}` : esc(tr.label)}</span>
+                      <span class="trial-pill ${isB ? "is-best" : ""} ${tr.id === activeTrial?.id ? "is-selected" : ""}" ${qTip ? `title="${esc(qTip)}"` : ""} data-fppicktr="${esc(tr.id)}">
+                        <span>#${i + 1}${isB ? " ★" : ""}${qDot}: ${v !== undefined ? `${fmtDa(v, primDec)} ${primUnit}` : esc(tr.label)}</span>
                         <button type="button" class="tp-del" data-fpdeltr="${esc(tr.id)}" title="Slet forsøg">✕</button>
                       </span>
                     `;

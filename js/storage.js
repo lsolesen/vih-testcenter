@@ -1,5 +1,5 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial, decodeCompactSeries } from "./acp-parser.js?v=51";
+import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "./acp-parser.js?v=69";
 
 export const STORAGE_KEY = "force_lab_state_v1";
 export const APP_ID = "vih-kraft-test-lab";
@@ -620,6 +620,104 @@ export function normalizeSexValue(rawSex) {
   return "Mand";
 }
 
+// ==================== NESTED TAGS (ÅRGANGSSIKKER), VIRTUELLE OVER-TAGS & HURTIG OMDØBNING ====================
+// Standard-separator er "/", mens ":" og "::" også understøttes og normaliseres til "/".
+// VIGTIGT: Årgange som "19/20", "24/25" og "25/26" beskyttes, så "Håndbold piger 19/20" forbliver ét tag,
+// og "VIES Fodbold/25/26" splittes korrekt i ["VIES Fodbold", "25/26"]!
+const SEASON_SLASH_SENTINEL = "\uE000";
+
+function protectSeasonSlashes(str) {
+  return String(str || "").replace(/\b(\d{2})\/(\d{2})\b/g, `$1${SEASON_SLASH_SENTINEL}$2`);
+}
+
+function restoreSeasonSlashes(str) {
+  return String(str || "").split(SEASON_SLASH_SENTINEL).join("/");
+}
+
+export function splitNestedTagSegments(rawTag) {
+  const s = String(rawTag || "").replace(/\s+/g, " ").trim();
+  if (!s) return [];
+  const protectedStr = protectSeasonSlashes(s);
+  return protectedStr
+    .split(/(?:\s*\/\s*|\s*::\s*|\s*:\s*)/)
+    .map((seg) => restoreSeasonSlashes(seg).trim())
+    .filter(Boolean);
+}
+
+export function normalizeNestedTagPath(rawTag, { canonicalSep = "/" } = {}) {
+  const segs = splitNestedTagSegments(rawTag);
+  if (!segs.length) return String(rawTag || "").trim();
+  return segs.join(canonicalSep);
+}
+
+export function getNestedTagAncestors(rawTag) {
+  const segs = splitNestedTagSegments(rawTag);
+  if (segs.length <= 1) return [];
+  const res = [];
+  for (let i = 1; i < segs.length; i++) {
+    res.push(segs.slice(0, i).join("/"));
+  }
+  return res;
+}
+
+export function tagMatchesFilterOrScope(candidateTag, filterTag) {
+  const fSegs = splitNestedTagSegments(filterTag).map((x) => x.toLowerCase());
+  if (!fSegs.length) return true;
+  const cSegs = splitNestedTagSegments(candidateTag).map((x) => x.toLowerCase());
+  if (cSegs.length < fSegs.length) return false;
+  for (let i = 0; i < fSegs.length; i++) {
+    if (cSegs[i] !== fSegs[i]) return false;
+  }
+  return true;
+}
+
+// Bygger en flad, hierarkisk sorteret liste til tag-vælgere med virtuelle forælder-tags (f.eks. "VIES Fodbold (alle)")
+export function buildHierarchicalTagOptions(rawTags = []) {
+  const exactMap = new Map(); // low -> canonical
+  const childrenCountByParent = new Map(); // parentLow -> Set of childLows
+
+  for (const raw of rawTags || []) {
+    const norm = normalizeNestedTagPath(raw);
+    if (!norm) continue;
+    const low = norm.toLowerCase();
+    if (!exactMap.has(low)) exactMap.set(low, norm);
+
+    const ancestors = getNestedTagAncestors(norm);
+    for (const anc of ancestors) {
+      const ancLow = anc.toLowerCase();
+      if (!exactMap.has(ancLow)) exactMap.set(ancLow, anc);
+      if (!childrenCountByParent.has(ancLow)) childrenCountByParent.set(ancLow, new Set());
+      childrenCountByParent.get(ancLow).add(low);
+    }
+  }
+
+  const items = Array.from(exactMap.entries()).map(([low, value]) => {
+    const segs = splitNestedTagSegments(value);
+    const childCount = childrenCountByParent.get(low)?.size || 0;
+    return {
+      value,
+      low,
+      segs,
+      depth: Math.max(0, segs.length - 1),
+      shortLabel: segs[segs.length - 1] || value,
+      parentPath: segs.length > 1 ? segs.slice(0, -1).join("/") : "",
+      isParent: childCount > 0,
+      childCount
+    };
+  });
+
+  items.sort((a, b) => {
+    const minLen = Math.min(a.segs.length, b.segs.length);
+    for (let i = 0; i < minLen; i++) {
+      const cmp = a.segs[i].localeCompare(b.segs[i], "da", { numeric: true, sensitivity: "base" });
+      if (cmp !== 0) return cmp;
+    }
+    return a.segs.length - b.segs.length;
+  });
+
+  return items;
+}
+
 export function parseAthleteTags(profileOrRaw) {
   let raw = "";
   if (typeof profileOrRaw === "string") {
@@ -634,7 +732,7 @@ export function parseAthleteTags(profileOrRaw) {
   const seen = new Set();
   const out = [];
   for (const part of String(raw || "").split(/[,;]+/)) {
-    const t = part.trim();
+    const t = normalizeNestedTagPath(part, { canonicalSep: "/" });
     if (!t || t.includes("@")) continue;
     const low = t.toLowerCase();
     if (!seen.has(low)) {
@@ -645,9 +743,181 @@ export function parseAthleteTags(profileOrRaw) {
   return out;
 }
 
+function buildTagRemapper(fromNorm, toNorm, cascadeChildren = true) {
+  const fromSegsLow = splitNestedTagSegments(fromNorm).map((x) => x.toLowerCase());
+  const toSegs = splitNestedTagSegments(toNorm);
+  return (tRaw) => {
+    const curSegs = splitNestedTagSegments(tRaw);
+    if (!curSegs.length) return String(tRaw || "").trim();
+    if (curSegs.length < fromSegsLow.length) return curSegs.join("/");
+    for (let i = 0; i < fromSegsLow.length; i++) {
+      if (curSegs[i].toLowerCase() !== fromSegsLow[i]) return curSegs.join("/");
+    }
+    if (curSegs.length === fromSegsLow.length) {
+      return toSegs.join("/");
+    }
+    if (cascadeChildren) {
+      return [...toSegs, ...curSegs.slice(fromSegsLow.length)].join("/");
+    }
+    return curSegs.join("/");
+  };
+}
+
+export function previewRenameTagAcrossWorkspace(stateObj, oldTagRaw, newTagRaw, { cascadeChildren = true } = {}) {
+  const fromNorm = normalizeNestedTagPath(oldTagRaw, { canonicalSep: "/" });
+  const toNorm = normalizeNestedTagPath(newTagRaw, { canonicalSep: "/" });
+  if (!fromNorm || !toNorm) {
+    return { ok: false, fromTag: fromNorm, toTag: toNorm, athletesCount: 0, teamsCount: 0 };
+  }
+  if (fromNorm.toLowerCase() === toNorm.toLowerCase() && fromNorm === toNorm) {
+    return { ok: true, fromTag: fromNorm, toTag: toNorm, athletesCount: 0, teamsCount: 0 };
+  }
+  const remapOneTag = buildTagRemapper(fromNorm, toNorm, cascadeChildren);
+
+  let teamsCount = 0;
+  for (const tm of stateObj?.labSettings?.teams || []) {
+    const curTag = String(tm.tag || tm.name || "").trim();
+    const nextTag = remapOneTag(curTag);
+    if (nextTag && nextTag !== curTag) teamsCount++;
+  }
+
+  let athletesCount = 0;
+  for (const ath of stateObj?.athletes || []) {
+    const curTags = parseAthleteTags(ath.profile);
+    if (curTags.some((tg) => remapOneTag(tg) !== tg)) athletesCount++;
+  }
+  return { ok: true, fromTag: fromNorm, toTag: toNorm, athletesCount, teamsCount };
+}
+
+export function renameTagAcrossWorkspace(
+  stateObj,
+  oldTagRaw,
+  newTagRaw,
+  { cascadeChildren = true, touchAthleteTimestamps = true } = {}
+) {
+  const fromNorm = normalizeNestedTagPath(oldTagRaw, { canonicalSep: "/" });
+  const toNorm = normalizeNestedTagPath(newTagRaw, { canonicalSep: "/" });
+  if (!fromNorm || !toNorm) {
+    return { ok: false, reason: "Angiv både nuværende og nyt tag.", athletesUpdated: 0, teamsUpdated: 0, touchedAthletes: [] };
+  }
+  const fromLow = fromNorm.toLowerCase();
+  if (fromLow === toNorm.toLowerCase() && fromNorm === toNorm) {
+    return { ok: true, athletesUpdated: 0, teamsUpdated: 0, fromTag: fromNorm, toTag: toNorm, touchedAthletes: [] };
+  }
+
+  const remapOneTag = buildTagRemapper(fromNorm, toNorm, cascadeChildren);
+
+  let teamsUpdated = 0;
+  for (const tm of stateObj?.labSettings?.teams || []) {
+    const curTag = String(tm.tag || tm.name || "").trim();
+    const nextTag = remapOneTag(curTag);
+    if (nextTag && nextTag !== curTag) {
+      tm.tag = nextTag;
+      if (!tm.name || normalizeNestedTagPath(tm.name).toLowerCase() === fromLow || tm.name === curTag) {
+        tm.name = nextTag;
+      }
+      tm.updatedAt = Date.now();
+      teamsUpdated++;
+    }
+  }
+
+  let athletesUpdated = 0;
+  const touchedAthletes = [];
+  const nowMs = Date.now();
+  for (const ath of stateObj?.athletes || []) {
+    const curTags = parseAthleteTags(ath.profile);
+    if (!curTags.length) continue;
+    let changedHere = false;
+    const mapped = [];
+    const seenLow = new Set();
+    for (const tg of curTags) {
+      const mappedTg = remapOneTag(tg);
+      if (mappedTg !== tg) changedHere = true;
+      const mLow = mappedTg.toLowerCase();
+      if (mappedTg && !seenLow.has(mLow)) {
+        seenLow.add(mLow);
+        mapped.push(mappedTg);
+      }
+    }
+    if (changedHere) {
+      ath.profile.tags = mapped;
+      ath.profile.groupTag = mapped.join(", ");
+      if (touchAthleteTimestamps) ath.updatedAt = nowMs;
+      athletesUpdated++;
+      touchedAthletes.push(ath);
+    }
+  }
+
+  const grpSet = new Set();
+  for (const g of stateObj?.labSettings?.knownGroups || []) {
+    const mappedG = remapOneTag(g);
+    if (mappedG) grpSet.add(mappedG);
+  }
+  for (const tm of stateObj?.labSettings?.teams || []) {
+    const tVal = normalizeNestedTagPath(tm.tag || tm.name || "");
+    if (tVal) grpSet.add(tVal);
+  }
+  for (const ath of stateObj?.athletes || []) {
+    for (const tg of parseAthleteTags(ath.profile)) grpSet.add(tg);
+  }
+  stateObj.labSettings.knownGroups = Array.from(grpSet);
+
+  return {
+    ok: true,
+    fromTag: fromNorm,
+    toTag: toNorm,
+    athletesUpdated,
+    teamsUpdated,
+    touchedAthletes
+  };
+}
+
 export function getAllTestModules(labSettings) {
   const custom = Array.isArray(labSettings?.customTestModules) ? labSettings.customTestModules : [];
   return [...BUILTIN_TEST_MODULES, ...custom];
+}
+
+const COMPACT_FIELD_HEADER_OVERRIDES = {
+  imtp_max_force_n: { title: "Max force", unit: "N" },
+  imtp_max_force_kg: { title: "Max force", unit: "kg" },
+  imtp_rel_strength: { title: "Rel. styrke", unit: "kg / kg KV" },
+  imtp_rfd_100: { title: "RFD 0–100 ms", unit: "N/s" },
+  imtp_rfd_250: { title: "RFD 0–250 ms", unit: "N/s" },
+  imtp_imp_100: { title: "Impuls 0–100 ms", unit: "N·s" },
+  imtp_imp_200: { title: "Impuls 0–200 ms", unit: "N·s" },
+  imtp_imp_250: { title: "Impuls 0–250 ms", unit: "N·s" },
+  dsi_ratio: { title: "DSI Ratio", unit: "CMJ / IMTP" },
+  cmj_fp_flight_total_ratio: { title: "Svæve / Total", unit: "ratio" },
+  abalakov_fp_flight_total_ratio: { title: "Svæve / Total", unit: "ratio" },
+  dj_flight_contact_ratio: { title: "Svæve / Total", unit: "ratio" },
+  sj_fp_flight_con_ratio: { title: "Svæve / Con", unit: "ratio" },
+  sj_fp_time_con: { title: "TimeCon", unit: "s" },
+  dj_contact_time: { title: "Kontakttid", unit: "s" },
+  dj_mat_rsi: { title: "RSI", unit: "Ft / Ct" },
+  yoyo_ir1_vo2: { title: "Kondital", unit: "ml/kg/min" },
+  yoyo_ir2_vo2: { title: "Kondital", unit: "ml/kg/min" }
+};
+
+export function splitFieldHeaderParts(field) {
+  if (!field) return { title: "", unit: "", fullLabel: "" };
+  const fullLabel = String(field.label || field.key || "").trim();
+  const ov = COMPACT_FIELD_HEADER_OVERRIDES[field.key];
+  if (ov) {
+    return { title: ov.title, unit: ov.unit, fullLabel };
+  }
+  let rawTitle = fullLabel.replace(/Rate of Force Development\s*\(RFD\)/gi, "RFD").trim();
+  let unit = String(field.unit || "").trim();
+
+  // Fjern afsluttende parentes-enhed i titlen (f.eks. "Hoppehøjde (cm)" -> titel "Hoppehøjde", enhed "cm")
+  const parenMatch = rawTitle.match(/^(.*?)\s*\(([^()]{1,16})\)\s*$/);
+  if (parenMatch) {
+    const pContent = parenMatch[2].trim();
+    if (!unit || pContent.toLowerCase() === unit.toLowerCase() || /^(?:n|kg|s|ms|cm|m|w|%|km\/t|m\/s|n\/s|n·s|ml\/.*|level)$/i.test(pContent)) {
+      rawTitle = parenMatch[1].trim();
+      if (!unit) unit = pContent;
+    }
+  }
+  return { title: rawTitle || fullLabel, unit, fullLabel };
 }
 
 export function formatModuleOptionLabel(mod) {
@@ -805,35 +1075,43 @@ export function recomputeTestSessionMetrics(session, labSettings = null) {
     const primKey = modDef?.primaryMetric || "cmj_fp_height";
     const selectionMode = modData.selectionMode || "best";
 
+    const effBw = bw || 60;
     for (const tr of trials) {
       tr.moduleId = modId;
+      let analysisRes = null;
       if (Array.isArray(tr.rowsEncoded) && tr.rowsEncoded.length) {
-        const res = analyzeForceTrial(tr, {
+        analysisRes = analyzeForceTrial(tr, {
           bodyMassKg: bw || tr.bodyMassKg || 60,
           heightMode: session.heightMode || "flight",
           addBodyWeight: Boolean(session.imtpAddBodyWeight),
           moduleId: modId
         });
-        if (res) {
-          tr.metrics = { ...(tr.metrics || {}), ...res.metrics };
-          tr.markers = res.markers;
+        if (analysisRes) {
+          tr.metrics = { ...(tr.metrics || {}), ...analysisRes.metrics };
+          tr.markers = analysisRes.markers;
         }
       }
+      tr.quality = diagnoseForceTrialQuality(tr, analysisRes, {
+        moduleId: modId,
+        bodyMassKg: bw || tr.bodyMassKg || effBw
+      });
     }
 
-    let bestTrial = trials[0];
-    for (const tr of trials) {
-      const vCur = Number(tr.metrics?.[primKey]);
-      const vBest = Number(bestTrial.metrics?.[primKey]);
-      if (Number.isFinite(vCur) && (!Number.isFinite(vBest) || vCur > vBest)) bestTrial = tr;
-    }
+    const primFieldDef = modDef?.fields?.find((f) => f.key === primKey);
+    const { bestTrial, skippedHigherCriticalIds } = pickBestForceTrial(trials, {
+      primKey,
+      dir: primFieldDef?.dir || "higher"
+    });
     modData.bestTrialId = bestTrial?.id || null;
+    modData.skippedHigherCriticalIds = skippedHigherCriticalIds;
 
     if (selectionMode === "avg") {
+      const validAvgPool = trials.filter((tr) => !tr?.quality?.hasCritical);
+      const avgSource = validAvgPool.length > 0 ? validAvgPool : trials;
       const keys = new Set();
-      trials.forEach((tr) => Object.keys(tr.metrics || {}).forEach((k) => keys.add(k)));
+      avgSource.forEach((tr) => Object.keys(tr.metrics || {}).forEach((k) => keys.add(k)));
       for (const k of keys) {
-        const vals = trials.map((tr) => Number(tr.metrics?.[k])).filter(Number.isFinite);
+        const vals = avgSource.map((tr) => Number(tr.metrics?.[k])).filter(Number.isFinite);
         if (vals.length) {
           const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
           const fieldDef = modDef?.fields?.find((f) => f.key === k);
@@ -1607,10 +1885,18 @@ export function ensureLabSettings(state) {
         t.metrics.jump_reach_cm !== undefined ||
         t.metrics.pull_strength_kg !== undefined ||
         !t._metricsReadyV36 ||
-        (hasForceCurves && !t._flightWindowFixedV44);
+        (hasForceCurves && (!t._flightWindowFixedV44 || !t._qualityEngineV57 || !t._sjOnsetFixedV59 || !t._impulseCalibratedV60 || !t._adaptiveBwFixedV61 || !t._sjDetectFixedV63 || !t._cmjUnweightFixedV65));
       if (needsLegacyFix) {
         recomputeTestSessionMetrics(t, state.labSettings);
-        if (hasForceCurves) t._flightWindowFixedV44 = true;
+        if (hasForceCurves) {
+          t._flightWindowFixedV44 = true;
+          t._qualityEngineV57 = true;
+          t._sjOnsetFixedV59 = true;
+          t._impulseCalibratedV60 = true;
+          t._adaptiveBwFixedV61 = true;
+          t._sjDetectFixedV63 = true;
+          t._cmjUnweightFixedV65 = true;
+        }
       }
     }
   }
@@ -1691,7 +1977,7 @@ function broadcastTabMutation(writeOpts = {}, stateObj = null) {
   } catch {}
 }
 
-function openIdbDatabase() {
+function openIdbDatabase(attempt = 0) {
   if (typeof window === "undefined" || !("indexedDB" in window)) return Promise.resolve(null);
   if (_idbDbPromise) return _idbDbPromise;
   _idbDbPromise = new Promise((resolve) => {
@@ -1723,7 +2009,14 @@ function openIdbDatabase() {
       };
       req.onblocked = () => {
         _idbDbPromise = null;
-        resolve(null);
+        if (attempt < 3) {
+          setTimeout(() => {
+            openIdbDatabase(attempt + 1).then(resolve);
+          }, 300 * (attempt + 1));
+        } else {
+          console.warn("IndexedDB opgradering blokeret af en anden åben fane. Luk øvrige faner og genindlæs.");
+          resolve(null);
+        }
       };
     } catch {
       _idbDbPromise = null;
@@ -1778,7 +2071,7 @@ export async function readStateFromIndexedDb() {
     }
   });
 
-  if (v2Result) {
+  if (v2Result && Array.isArray(v2Result.athletes) && v2Result.athletes.length > 0) {
     const { meta, athletes } = v2Result;
     const byId = new Map();
     for (const a of athletes) {
@@ -1831,6 +2124,19 @@ export async function readStateFromIndexedDb() {
       console.info(`✓ IndexedDB migreret fra monolitisk v1 til per-udøver v2 (${(legacyBlob.athletes || []).length} udøvere).`);
     }
     return legacyBlob;
+  }
+  if (v2Result && v2Result.meta) {
+    const { meta } = v2Result;
+    return {
+      appId: meta?.appId || APP_ID,
+      schemaVersion: meta?.schemaVersion || SCHEMA_VERSION,
+      activeAthleteId: meta?.activeAthleteId || null,
+      activeTestId: meta?.activeTestId || null,
+      labSettings: meta?.labSettings || JSON.parse(JSON.stringify(DEFAULT_LAB_SETTINGS)),
+      trash: meta?.trash || { athletes: [], tests: [], rounds: [] },
+      deletedIds: meta?.deletedIds || { athletes: [], tests: [] },
+      athletes: []
+    };
   }
   return null;
 }
@@ -2048,7 +2354,8 @@ export async function hydrateStateFromIndexedDb(currentState) {
       !currentState._isUnsavedSeedFallback;
 
     if (!savedIdb || typeof savedIdb !== "object") {
-      if (currentState) {
+      // SIKKERHEDSLÅS: Overskriv ALDRIG IndexedDB med en tom localStorage-peger (`_storedInIndexedDb: true`, `athletes: []`)!
+      if (currentState && !currentState._storedInIndexedDb) {
         delete currentState._isUnsavedSeedFallback;
         await writeStateToIndexedDb(currentState, { fullRewrite: true });
         buildCompactLocalStoragePointer(currentState);
@@ -2338,6 +2645,128 @@ export function makePlannedRoundTombstoneKey(teamIdOrTag, roundLabelOrKey) {
   const tPart = String(teamIdOrTag || "").trim().toLowerCase();
   const rPart = String(roundLabelOrKey || "").trim().toLowerCase();
   return tPart && rPart ? `${tPart}::${rPart}` : "";
+}
+
+const FORCE_MOD_TO_ACP_KIND = {
+  cmj_force: "cmj",
+  abalakov_force: "abalakov",
+  sj_force: "sj",
+  dj_force: "dj",
+  imtp: "imtp"
+};
+
+/**
+ * Flytter ét eller flere kraftplatform-forsøg (.acp) fra ét modul (f.eks. cmj_force) til et andet (f.eks. sj_force),
+ * opdaterer trial.kind / moduleId, tombstoner det gamle trialId (så Cloud Sync aldrig duplikerer forsøget under det gamle modul),
+ * rydder gamle nøgletal hvis kildemodulet tømmes, og genberegner begge moduler med det samme.
+ */
+export function moveForceTrialsToModule({
+  state,
+  athlete,
+  test,
+  fromModId,
+  toModId,
+  trialIds = []
+} = {}) {
+  if (!test || !fromModId || !toModId || fromModId === toModId) {
+    return { ok: false, movedCount: 0, newTrialIds: [] };
+  }
+  const srcModObj = test.trialsByModule?.[fromModId];
+  if (!srcModObj || !Array.isArray(srcModObj.trials) || !srcModObj.trials.length) {
+    return { ok: false, movedCount: 0, newTrialIds: [] };
+  }
+  const toModDef = getModuleById(toModId, state?.labSettings);
+  if (!toModDef || !toModDef.supportsAcp) {
+    return { ok: false, movedCount: 0, newTrialIds: [] };
+  }
+
+  const targetIdSet = new Set((Array.isArray(trialIds) ? trialIds : [trialIds]).filter(Boolean).map(String));
+  const movingTrials = targetIdSet.size > 0
+    ? srcModObj.trials.filter((tr) => tr && targetIdSet.has(String(tr.id)))
+    : [...srcModObj.trials];
+
+  if (!movingTrials.length) {
+    return { ok: false, movedCount: 0, newTrialIds: [] };
+  }
+
+  const nowMs = Date.now();
+  const nextKind = toModDef.acpKind || FORCE_MOD_TO_ACP_KIND[toModId] || "cmj";
+
+  if (!test.trialsByModule[toModId] || typeof test.trialsByModule[toModId] !== "object") {
+    test.trialsByModule[toModId] = { selectionMode: "best", bestTrialId: null, trials: [] };
+  }
+  if (!Array.isArray(test.trialsByModule[toModId].trials)) {
+    test.trialsByModule[toModId].trials = [];
+  }
+
+  // Sørg for at mål-modulet er aktivt på testrunden, og nulstil evt. gamle felt-tombstones på mål-modulets nøgletal
+  if (!Array.isArray(test.activeModules)) test.activeModules = [];
+  if (!test.activeModules.includes(toModId)) {
+    test.activeModules.push(toModId);
+  }
+  const destFieldKeys = (toModDef.fields || []).map((f) => f.key);
+  if (toModId === "imtp") destFieldKeys.push("imtp_imp_100", "imtp_imp_200", "imtp_imp_250");
+  clearFieldTombstoneOnSet(test, destFieldKeys);
+
+  // Kopiér evt. udstyrsvalg fra kildemodulet, hvis målmodulet ikke har et sat endnu
+  if (test.moduleEquipment?.[fromModId] && !test.moduleEquipment?.[toModId]) {
+    test.moduleEquipment[toModId] = test.moduleEquipment[fromModId];
+  }
+
+  const movingOldIds = new Set(movingTrials.map((tr) => String(tr.id)));
+  const newTrialIds = [];
+
+  for (const origTr of movingTrials) {
+    recordTrialTombstone(state, test, origTr.id);
+    const newId = uid("trial");
+    newTrialIds.push(newId);
+    const cloned = JSON.parse(JSON.stringify(origTr));
+    cloned.id = newId;
+    cloned.kind = nextKind;
+    cloned.moduleId = toModId;
+    cloned.customOnsetSec = null; // Lad mål-protokollens egen t0-detektor finde rigtig startstreg
+    cloned.metrics = {};
+    cloned.markers = {};
+    delete cloned.quality;
+    test.trialsByModule[toModId].trials.push(cloned);
+  }
+
+  // Fjern de flyttede forsøg fra kildemodulet
+  srcModObj.trials = srcModObj.trials.filter((tr) => tr && !movingOldIds.has(String(tr.id)));
+  if (srcModObj.selectionMode && movingOldIds.has(String(srcModObj.selectionMode))) {
+    srcModObj.selectionMode = "best";
+  }
+
+  // Hvis kildemodulet nu er helt tomt for kurver (og ikke har manuelle scalarTrials), ryd kildemodulets nøgletal pænt
+  const fromModDef = getModuleById(fromModId, state?.labSettings);
+  if (srcModObj.trials.length === 0 && fromModDef) {
+    const hasManualScalars = (fromModDef.fields || []).some(
+      (f) => Array.isArray(test.scalarTrials?.[f.key]) && test.scalarTrials[f.key].some((v) => v !== "" && v !== null && v !== undefined)
+    );
+    if (!hasManualScalars) {
+      const clearedKeys = (fromModDef.fields || []).map((f) => f.key);
+      if (fromModId === "imtp") clearedKeys.push("imtp_imp_100", "imtp_imp_200", "imtp_imp_250");
+      for (const ck of clearedKeys) {
+        if (test.metrics && ck in test.metrics) {
+          test.metrics[ck] = null;
+        }
+      }
+      recordClearedMetricStamp(test, clearedKeys, nowMs);
+      // Hvis kildemodulet nu står helt tomt efter flytning, fjern det fra activeModules så der ikke efterlades et spøgelseskort
+      test.activeModules = (test.activeModules || []).filter((mId) => mId !== fromModId);
+    }
+  }
+
+  test.updatedAt = nowMs;
+  if (athlete) athlete.updatedAt = nowMs;
+  recomputeTestSessionMetrics(test, state?.labSettings);
+
+  return {
+    ok: true,
+    movedCount: newTrialIds.length,
+    newTrialIds,
+    sourceEmpty: srcModObj.trials.length === 0
+  };
 }
 
 export function recordTrialTombstone(state, testObj, trialId) {
@@ -2721,7 +3150,7 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
   for (const t of sortedTests) {
     const m = t.metrics || {};
     const flags = [];
-    const pushFlag = (type, severity, text, modIds = []) => flags.push({ type, severity, text, modIds });
+    const pushFlag = (type, severity, text, modIds = [], extra = {}) => flags.push({ type, severity, text, modIds, ...extra });
 
     const w = parsePos(t.weightKg);
     const h = parsePos(t.heightCm);
@@ -2778,12 +3207,12 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
     }
     if (s30 !== null) {
       if (s30 < 3.45) {
-        pushFlag("sprint", "critical", `30m tid for lav (${fmtQcDa(s30, 2)} s — sandsynligvis 20m distance i 30m-felt)`, sprintMods);
+        pushFlag("sprint", "critical", `30m tid for lav (${fmtQcDa(s30, 2)} s — sandsynligvis 20m distance i 30m-felt)`, sprintMods, { code: "sprint_30m_likely_20m" });
       } else if (s10 !== null && (s30 - s10) < 1.95) {
         const dt1030 = s30 - s10;
-        pushFlag("sprint", "critical", `Urealistisk 10–30m split (${fmtQcDa(dt1030, 2)} s: 10m=${fmtQcDa(s10, 2)}s, 30m=${fmtQcDa(s30, 2)}s — ligner 20m tid)`, sprintMods);
+        pushFlag("sprint", "critical", `Urealistisk 10–30m split (${fmtQcDa(dt1030, 2)} s: 10m=${fmtQcDa(s10, 2)}s, 30m=${fmtQcDa(s30, 2)}s — ligner 20m tid)`, sprintMods, { code: "sprint_30m_likely_20m" });
       } else if (athDiscId === "haandbold" && s20 === null && !(t.activeModules || []).includes("sprint_football")) {
-        pushFlag("sprint", "warn", `30m sprint (${fmtQcDa(s30, 2)} s) registreret på håndboldspiller uden 20m tid`, sprintMods);
+        pushFlag("sprint", "warn", `30m sprint (${fmtQcDa(s30, 2)} s) registreret på håndboldspiller uden 20m tid`, sprintMods, { code: "sprint_30m_likely_20m" });
       } else if (s30 > 5.80) {
         pushFlag("sprint", "warn", `Meget høj 30m tid (${fmtQcDa(s30, 2)} s)`, ["sprint_football"]);
       }
@@ -2870,48 +3299,33 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
       pushFlag("imtp", "warn", `Meget høj IMTP RFD (${fmtQcDa(m.imtp_rfd_100 || m.imtp_rfd_250, 0)} N/s)`, ["imtp"]);
     }
 
-    // Tjek det valgte IMTP .acp-forsøg for nedadgående bevægelse (countermovement / vægtaflastnings-dyk >= 25 N før træk-start t0)
-    const imtpModObj = t.trialsByModule?.imtp;
-    if (Array.isArray(imtpModObj?.trials) && imtpModObj.trials.length > 0) {
-      const selM = imtpModObj.selectionMode || "best";
-      const targetImtpTrials = selM === "avg"
-        ? imtpModObj.trials
-        : [
-            (selM === "best"
-              ? imtpModObj.trials.find((x) => x.id === imtpModObj.bestTrialId)
-              : imtpModObj.trials.find((x) => x.id === selM)) || imtpModObj.trials[0]
-          ].filter(Boolean);
+    // Kør den fælles biomekaniske kvalitetsmotor på KUN det gældende/valgte .acp-forsøg pr. modul (så fravalgte dårlige forsøg aldrig forurener testrunden!)
+    if (t.trialsByModule && typeof t.trialsByModule === "object") {
+      const bwForQc = w || 60;
+      for (const [fpModId, fpModObj] of Object.entries(t.trialsByModule)) {
+        const trArr = Array.isArray(fpModObj?.trials) ? fpModObj.trials : [];
+        if (!trArr.length) continue;
+        const selM = fpModObj.selectionMode || "best";
+        const activeTrialsForQc = selM === "avg"
+          ? (trArr.filter((x) => !x?.quality?.hasCritical).length ? trArr.filter((x) => !x?.quality?.hasCritical) : trArr)
+          : [
+              (selM === "best"
+                ? trArr.find((x) => x.id === fpModObj.bestTrialId)
+                : trArr.find((x) => x.id === selM)) || trArr[0]
+            ].filter(Boolean);
 
-      let worstDipN = 0;
-      let worstDipSec = null;
-      for (const tr of targetImtpTrials) {
-        const dipRes = measureImtpTrialPrePullDip(tr);
-        if (dipRes.dipN > worstDipN) {
-          worstDipN = dipRes.dipN;
-          worstDipSec = dipRes.dipSec;
+        const qType = fpModId === "imtp" ? "imtp" : fpModId === "dj_force" ? "dj" : "cmj";
+        const seenCodes = new Set();
+        for (const tr of activeTrialsForQc) {
+          const qRes = tr.quality || diagnoseForceTrialQuality(tr, null, { moduleId: fpModId, bodyMassKg: bwForQc });
+          for (const iss of qRes.issues || []) {
+            if (seenCodes.has(iss.code)) continue;
+            seenCodes.add(iss.code);
+            // Undgå dobbelt-flag hvis generisk 0-RFD / fase-tid allerede blev sat ovenfor
+            if (iss.code === "imtp_zero_rfd" || iss.code === "cmj_phase_time" || iss.code === "cmj_ratio" || iss.code === "cmj_no_power") continue;
+            pushFlag(qType, iss.severity, iss.text, [fpModId], { isCurveFlag: true, code: iss.code });
+          }
         }
-      }
-      if (worstDipN >= 25) {
-        const dipSev = worstDipN >= 75 ? "critical" : "warn";
-        pushFlag(
-          "imtp",
-          dipSev,
-          `IMTP nedadgående bevægelse før træk-start (-${fmtQcDa(worstDipN, 0)} N dyk${worstDipSec !== null ? ` @ ${fmtQcDa(worstDipSec, 2)}s` : ""})`,
-          ["imtp"]
-        );
-      }
-    }
-
-    // Tjek Squat Jump (sj_force) for nedadgående bevægelse før afsæt (skal være rent koncentrisk fra bundposition)
-    const sjModObj = t.trialsByModule?.sj_force;
-    if (Array.isArray(sjModObj?.trials) && sjModObj.trials.length > 0) {
-      const selSj = sjModObj.selectionMode || "best";
-      const chosenSj = (selSj === "best"
-        ? sjModObj.trials.find((x) => x.id === sjModObj.bestTrialId)
-        : sjModObj.trials.find((x) => x.id === selSj)) || sjModObj.trials[0];
-      if (chosenSj?.markers?.hadDipWarning) {
-        const sjDipTxt = isFin(chosenSj.markers.sjDipN) && chosenSj.markers.sjDipN > 0 ? ` (-${fmtQcDa(chosenSj.markers.sjDipN, 0)} N)` : "";
-        pushFlag("cmj", "warn", `Squat Jump: Nedadgående countermovement-dyk${sjDipTxt} registreret før afsæt`, ["sj_force"]);
       }
     }
 
@@ -2945,7 +3359,7 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
       if (ir2 < 160 || ir2 > 2400) pushFlag("yoyo", "warn", `Usædvanlig Yo-Yo IR2 distance (${fmtQcDa(ir2, 0)} m)`, ["yoyo_ir2"]);
       else if (Math.round(ir2) % 40 !== 0) pushFlag("yoyo", "warn", `Yo-Yo IR2 (${fmtQcDa(ir2, 0)} m) går ikke op i 40 m shuttles`, ["yoyo_ir2"]);
       if (sex === "Kvinde" && ir2 >= 1200) {
-        pushFlag("yoyo", "warn", `Kvinde med høj Yo-Yo IR2 (${fmtQcDa(ir2, 0)} m — sandsynligvis løbet IR1)`, ["yoyo_ir2"]);
+        pushFlag("yoyo", "warn", `Kvinde med høj Yo-Yo IR2 (${fmtQcDa(ir2, 0)} m — sandsynligvis løbet IR1)`, ["yoyo_ir2"], { code: "yoyo_ir2_likely_ir1" });
       }
     }
 
@@ -3018,7 +3432,8 @@ export function evaluateAthleteQcAnomalies(ath, labSettingsOrTeams = null) {
         const pickedIdx = (selMode !== "best" && selMode !== "avg")
           ? trList.findIndex((tr) => tr.id === selMode)
           : null;
-        const vals = trList.map((tr) => tr?.metrics?.[primKey]);
+        const hasValidNonCrit = selMode === "best" && trList.some((tr) => !tr?.quality?.hasCritical);
+        const vals = trList.map((tr) => (hasValidNonCrit && tr?.quality?.hasCritical ? null : tr?.metrics?.[primKey]));
         const { summaryFlag } = evaluateTrialSpreadOutliers(vals, {
           dir: fDef?.dir || "higher",
           unit: fDef?.unit || "cm",
@@ -3724,7 +4139,7 @@ export function summarizeBackupJson(obj) {
   };
 }
 
-export function stampBackupEnvelope(stateObj, appVersion = "v51") {
+export function stampBackupEnvelope(stateObj, appVersion = "v69") {
   const cleanCopy = { ...(stateObj || {}) };
   delete cleanCopy._storedInIndexedDb;
   delete cleanCopy._isUnsavedSeedFallback;

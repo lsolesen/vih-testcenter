@@ -1,8 +1,8 @@
 // js/views/analysis-view.js — Interaktiv Kraftplatform-analyse med visuelle streger, kurvesletning, rådata-tabel & CSV-eksport
-import { getModuleById, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip, recordTrialTombstone, recordClearedMetricStamp } from "../storage.js?v=51";
-import { analyzeForceTrial, decodeCompactSeries } from "../acp-parser.js?v=51";
-import { renderForceCurveSvg } from "../charts-svg.js?v=51";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=51";
+import { getModuleById, getAllTestModules, splitFieldHeaderParts, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip, moveForceTrialsToModule, recordTrialTombstone, recordClearedMetricStamp } from "../storage.js?v=69";
+import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "../acp-parser.js?v=69";
+import { renderForceCurveSvg } from "../charts-svg.js?v=69";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=69";
 
 let uiSelectedModId = null;
 let uiSelectedTrialId = null;
@@ -12,6 +12,7 @@ let uiRawOnlyEvents = false;
 let uiRawShowAll = false;
 const RAW_DATA_RENDER_LIMIT = 150;
 let pendingDeleteTrialId = null;
+let uiMoveNotice = "";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -29,73 +30,8 @@ function fmtDaNum(v, dec = 1) {
   return Number(v).toFixed(dec).replace(".", ",");
 }
 
-// Detektér kurve-specifikke advarsler på et enkelt kraftplatform-forsøg (IMTP t0/RFD/nedadgående bevægelse samt CMJ/SJ/DJ faser)
-function diagnoseCurveTrial(trial, analysis, modId) {
-  const issues = [];
-  if (!trial || !analysis) return issues;
-  const mk = analysis.markers || {};
-  const m = analysis.metrics || {};
-  const kind = analysis.kind || trial.kind || "";
-  const push = (severity, text) => issues.push({ severity, text });
-
-  if (kind === "imtp" || modId === "imtp") {
-    const maxN = m.imtp_max_force_n;
-    const rfd100 = m.imtp_rfd_100;
-    const rfd250 = m.imtp_rfd_250;
-    if (typeof maxN === "number" && maxN > 0) {
-      if ((typeof rfd100 === "number" && rfd100 <= 0) || (typeof rfd250 === "number" && rfd250 <= 0)) {
-        push("critical", `RFD er 0 N/s ved t0 = ${fmtDaNum(mk.onsetSec, 3)}s — klik på kurven lige før den stejle kraftstigning for at sætte startstregen (t0)`);
-      } else {
-        if (typeof mk.onsetSec === "number" && mk.onsetSec <= 0.03) {
-          push("warn", `Startstreg t0 ligger helt i starten (${fmtDaNum(mk.onsetSec, 3)}s) — tjek at udøveren stod stille før træk-start, eller klik på kurven for at flytte t0`);
-        }
-        if (typeof rfd100 === "number" && rfd100 > 0 && rfd100 < 550 && maxN > 1000) {
-          push("warn", `Meget lav RFD 0–100 ms (${fmtDaNum(rfd100, 0)} N/s) ift. Max Force — t0 (${fmtDaNum(mk.onsetSec, 3)}s) står muligvis lidt for tidligt før selve rykket`);
-        }
-        if (typeof rfd100 === "number" && rfd100 > 18000) {
-          push("warn", `Usædvanlig høj RFD 0–100 ms (${fmtDaNum(rfd100, 0)} N/s) — tjek for ryk/stød i stangen ved t0`);
-        }
-      }
-
-      // Nedadgående bevægelse (countermovement / vægtaflastnings-dyk under hvile-baseline før træk-start t0)
-      const dipN = typeof mk.prePullDipN === "number" ? mk.prePullDipN : measureImtpTrialPrePullDip(trial).dipN;
-      const dipSec = mk.prePullDipSec ?? measureImtpTrialPrePullDip(trial).dipSec;
-      if (dipN >= 25) {
-        const dipSev = dipN >= 75 ? "critical" : "warn";
-        push(
-          dipSev,
-          `Nedadgående bevægelse før træk-start: Kraften dykker -${fmtDaNum(dipN, 0)} N under baseline${dipSec !== null ? ` ved ${fmtDaNum(dipSec, 2)}s` : ""} før t0 (${fmtDaNum(mk.onsetSec, 2)}s) — kontrollér om udøveren lavede et dyk/tilløb inden rykket`
-        );
-      }
-    }
-  } else if (kind === "cmj") {
-    const tTot = m.cmj_fp_time_total ?? m.abalakov_fp_time_total;
-    const rat = m.cmj_fp_flight_total_ratio ?? m.abalakov_fp_flight_total_ratio;
-    const pwr = m.cmj_fp_max_pos_power ?? m.abalakov_fp_max_pos_power;
-    if (typeof tTot === "number" && (tTot < 0.30 || tTot > 1.50)) {
-      push("critical", `Usædvanlig afsætstid (${fmtDaNum(tTot, 2)}s) — justér t0-startstregen ved at klikke på kurven før vægtaflastningen`);
-    }
-    if (typeof rat === "number" && rat > 1.30) {
-      push("critical", `Svæv/afsæt-ratio (${fmtDaNum(rat, 2)}) uden for normal — t0 ligger sandsynligvis for sent i afsættet`);
-    }
-    if (typeof pwr === "number" && pwr <= 500) {
-      push("critical", `Manglende positiv power (${fmtDaNum(pwr, 0)} W) på kurven`);
-    }
-  } else if (kind === "sj") {
-    if (mk.hadDipWarning) {
-      const sjDipTxt = typeof mk.sjDipN === "number" && mk.sjDipN > 0 ? ` (-${fmtDaNum(mk.sjDipN, 0)} N)` : "";
-      push("warn", `Nedadgående countermovement-dyk${sjDipTxt} registreret før afsæt på Squat Jump — bør være rent koncentrisk fra bundposition`);
-    }
-  } else if (kind === "dj") {
-    if (typeof m.dj_contact_time === "number" && (m.dj_contact_time < 0.12 || m.dj_contact_time > 0.45)) {
-      push(m.dj_contact_time > 0.55 ? "critical" : "warn", `Drop Jump kontakttid uden for normal (${fmtDaNum(m.dj_contact_time, 2)}s)`);
-    }
-    if (typeof m.dj_height === "number" && (m.dj_height < 10 || m.dj_height > 60)) {
-      push("warn", `Usædvanlig Drop Jump højde (${fmtDaNum(m.dj_height, 1)} cm)`);
-    }
-  }
-
-  return issues;
+function diagnoseCurveTrial(trial, analysis, modId, bw = 60) {
+  return diagnoseForceTrialQuality(trial, analysis, { moduleId: modId, bodyMassKg: bw }).issues;
 }
 
 // Find nærmeste indeks i tidsserien for et givet tidspunkt (sekunder)
@@ -145,7 +81,65 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   const activeEntry = modsWithCurves.find((m) => m.modId === uiSelectedModId);
   const trials = activeEntry.obj.trials;
   const selMode = activeEntry.obj.selectionMode || "best";
+
+  const bw = Number(test.weightKg) || Number(trials[0]?.bodyMassKg) || 60;
+
+  // Analysér alle forsøg i modulet med den opgraderede kvalitetsmotor FØR vi udpeger ★ Bedst og aktiv fane!
+  const trialAnalysesMap = new Map();
+  const trialQualityMap = new Map();
+  const trialIssuesMap = new Map();
+  for (const mEntry of modsWithCurves) {
+    for (const tr of mEntry.obj.trials) {
+      const trAn = analyzeForceTrial(tr, {
+        bodyMassKg: bw,
+        heightMode: test.heightMode || "flight",
+        addBodyWeight: Boolean(test.imtpAddBodyWeight),
+        moduleId: mEntry.modId
+      });
+      const qObj = diagnoseForceTrialQuality(tr, trAn, { moduleId: mEntry.modId, bodyMassKg: bw });
+      tr.quality = qObj;
+      trialAnalysesMap.set(tr.id, trAn);
+      trialQualityMap.set(tr.id, qObj);
+      trialIssuesMap.set(tr.id, [...qObj.issues]);
+    }
+    const primKey = mEntry.modDef?.primaryMetric;
+    const pField = (mEntry.modDef?.fields || []).find((f) => f.key === primKey);
+    const pickRes = pickBestForceTrial(mEntry.obj.trials, {
+      primKey: primKey || "cmj_fp_height",
+      dir: pField?.dir || "higher"
+    });
+    mEntry.obj.bestTrialId = pickRes.bestTrial?.id || mEntry.obj.bestTrialId || null;
+    mEntry.obj.skippedHigherCriticalIds = pickRes.skippedHigherCriticalIds || [];
+
+    if (primKey && mEntry.obj.trials.length >= 2) {
+      const mSel = mEntry.obj.selectionMode || "best";
+      const hasValidNonCrit = mSel === "best" && mEntry.obj.trials.some((tr) => !trialQualityMap.get(tr.id)?.hasCritical);
+      const { outlierMap } = evaluateTrialSpreadOutliers(
+        mEntry.obj.trials.map((tr) => {
+          if (hasValidNonCrit && trialQualityMap.get(tr.id)?.hasCritical) return null;
+          return trialAnalysesMap.get(tr.id)?.metrics?.[primKey] ?? tr.metrics?.[primKey];
+        }),
+        {
+          dir: pField?.dir || "higher",
+          unit: pField?.unit || "cm",
+          dec: pField?.dec ?? (primKey.includes("force") ? 0 : 1),
+          mode: mSel === "avg" ? "avg" : "best",
+          label: mEntry.modDef?.shortName || mEntry.modId
+        }
+      );
+      for (const [idx, outInfo] of outlierMap.entries()) {
+        const trObj = mEntry.obj.trials[idx];
+        if (trObj) {
+          const list = trialIssuesMap.get(trObj.id) || [];
+          list.push({ severity: outInfo.severity, code: "trial_spread", text: `Stor spredning ml. forsøg: ${outInfo.reason}` });
+          trialIssuesMap.set(trObj.id, list);
+        }
+      }
+    }
+  }
+
   const bestId = activeEntry.obj.bestTrialId;
+  const skippedCritIds = new Set(activeEntry.obj.skippedHigherCriticalIds || []);
 
   if (!uiSelectedTrialId || !trials.some((t) => t.id === uiSelectedTrialId)) {
     uiSelectedTrialId = (selMode !== "best" && selMode !== "avg" && trials.some((t) => t.id === selMode))
@@ -156,13 +150,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   const activeTrialIdx = Math.max(0, trials.findIndex((t) => t.id === activeTrial.id));
   const isActivePickedForReport = (selMode === "best" && activeTrial.id === bestId) || selMode === activeTrial.id;
 
-  const bw = Number(test.weightKg) || Number(activeTrial.bodyMassKg) || 60;
-  const analysis = analyzeForceTrial(activeTrial, {
-    bodyMassKg: bw,
-    heightMode: test.heightMode || "flight",
-    addBodyWeight: Boolean(test.imtpAddBodyWeight),
-    moduleId: uiSelectedModId
-  });
+  const analysis = trialAnalysesMap.get(activeTrial.id);
   const mk = analysis?.markers || {};
   const kind = analysis?.kind || activeTrial.kind || "cmj";
 
@@ -173,51 +161,19 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     showPowerOverlay: uiShowPower
   });
 
-  // Evaluér både runde-QC på modulet og live kurve-diagnostik pr. forsøg
+  // VIGTIGT: Isolér kurve-advarsler 100 % pr. forsøg, så en fejl i Forsøg #2 ALDRIG smitter over på Forsøg #1!
   const sessionQc = !test.invalidTest ? getTestQcEntry(athlete, test.id, state.labSettings) : null;
-  const trialAnalysesMap = new Map();
-  const trialIssuesMap = new Map();
-  for (const mEntry of modsWithCurves) {
-    for (const tr of mEntry.obj.trials) {
-      const trAn = tr.id === activeTrial.id && mEntry.modId === uiSelectedModId
-        ? analysis
-        : analyzeForceTrial(tr, {
-            bodyMassKg: bw,
-            heightMode: test.heightMode || "flight",
-            addBodyWeight: Boolean(test.imtpAddBodyWeight),
-            moduleId: mEntry.modId
-          });
-      trialAnalysesMap.set(tr.id, trAn);
-      trialIssuesMap.set(tr.id, diagnoseCurveTrial(tr, trAn, mEntry.modId));
-    }
-    const primKey = mEntry.modDef?.primaryMetric;
-    if (primKey && mEntry.obj.trials.length >= 2) {
-      const pField = (mEntry.modDef.fields || []).find((f) => f.key === primKey);
-      const { outlierMap } = evaluateTrialSpreadOutliers(
-        mEntry.obj.trials.map((tr) => trialAnalysesMap.get(tr.id)?.metrics?.[primKey] ?? tr.metrics?.[primKey]),
-        {
-          dir: pField?.dir || "higher",
-          unit: pField?.unit || "cm",
-          dec: pField?.dec ?? (primKey.includes("force") ? 0 : 1),
-          mode: mEntry.obj.selectionMode === "avg" ? "avg" : "best",
-          label: mEntry.modDef?.shortName || mEntry.modId
-        }
-      );
-      for (const [idx, outInfo] of outlierMap.entries()) {
-        const trObj = mEntry.obj.trials[idx];
-        if (trObj) {
-          const list = trialIssuesMap.get(trObj.id) || [];
-          list.push({ severity: outInfo.severity, text: `Stor spredning ml. forsøg: ${outInfo.reason}` });
-          trialIssuesMap.set(trObj.id, list);
-        }
-      }
-    }
-  }
-
   const activeTrialIssues = [...(trialIssuesMap.get(activeTrial.id) || [])];
-  const modSessionFlags = sessionQc
-    ? sessionQc.flags.filter((fl) => (fl.modIds || []).includes(uiSelectedModId))
-    : [];
+  const isActiveSkippedHigherCrit = selMode === "best" && skippedCritIds.has(activeTrial.id);
+
+  if (isActiveSkippedHigherCrit) {
+    const bestIdx = trials.findIndex((x) => x.id === bestId);
+    activeTrialIssues.unshift({
+      severity: "critical",
+      code: "skipped_best",
+      text: `Fravalgt som ★ Bedst pga. protokolfejl (selvom rå måling er højere) — Forsøg #${bestIdx + 1} bruges som gældende resultat. Klik "✓ Brug Forsøg #${activeTrialIdx + 1} som resultat" ovenfor, hvis du vil tvinge dette forsøg igennem.`
+    });
+  }
 
   const hasStaleImtpZero = (kind === "imtp" || uiSelectedModId === "imtp") &&
     ((test.metrics?.imtp_rfd_100 === 0 || test.metrics?.imtp_rfd_250 === 0) &&
@@ -228,15 +184,26 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
       severity: "critical",
       text: `Gemt IMTP RFD på testrunden står til 0 N/s (gammel t0 = 0s), men kurven viser nu RFD 0–100ms = ${fmtDaNum(analysis.metrics.imtp_rfd_100, 0)} N/s ved t0 = ${fmtDaNum(mk.onsetSec, 3)}s — klik "Opdatér & gem nøgletal" herunder!`
     });
-  } else {
-    for (const sf of modSessionFlags) {
-      if (!activeTrialIssues.some((x) => x.text.slice(0, 18) === sf.text.slice(0, 18))) {
-        activeTrialIssues.push({ severity: sf.severity, text: sf.text });
-      }
-    }
   }
 
   const hasCritCurveIssue = activeTrialIssues.some((x) => x.severity === "critical");
+
+  // Mulige kraftplatform-målmoduler ved omkategorisering af fejlkategoriserede .acp-forsøg (f.eks. CMJ <-> Squat Jump)
+  const allAcpModules = getAllTestModules(state.labSettings).filter((m) => m.supportsAcp && m.id !== uiSelectedModId);
+  const jumpAcpIds = new Set(["cmj_force", "sj_force", "abalakov_force", "dj_force"]);
+  const sortedReclassTargets = [...allAcpModules].sort((a, b) => {
+    const aSameFam = jumpAcpIds.has(uiSelectedModId) === jumpAcpIds.has(a.id) ? 0 : 1;
+    const bSameFam = jumpAcpIds.has(uiSelectedModId) === jumpAcpIds.has(b.id) ? 0 : 1;
+    return aSameFam - bSameFam;
+  });
+
+  let suggestedMoveModId = "";
+  if (activeTrialIssues.some((x) => x.code === "cmj_looks_like_sj") && uiSelectedModId !== "sj_force") {
+    suggestedMoveModId = "sj_force";
+  } else if (activeTrialIssues.some((x) => x.code === "sj_crit_dip" || x.code === "sj_warn_dip") && uiSelectedModId === "sj_force") {
+    suggestedMoveModId = "cmj_force";
+  }
+  const suggestedMoveModDef = suggestedMoveModId ? getModuleById(suggestedMoveModId, state.labSettings) : null;
 
   // Rådata-serie til tabel & CSV-eksport
   const rawSeries = decodeCompactSeries(activeTrial.rowsEncoded || []);
@@ -347,12 +314,15 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
             ${trials.map((tr, i) => {
               const tIss = trialIssuesMap.get(tr.id) || [];
               const tCrit = tIss.some((x) => x.severity === "critical");
-              const tBadge = (!test.qcApproved && tIss.length) ? ` ${tCrit ? "🔴" : "🟡"}` : "";
+              const isSkippedCrit = selMode === "best" && skippedCritIds.has(tr.id);
+              const tBadge = !test.qcApproved
+                ? (tCrit ? " 🔴" : tIss.length ? " 🟡" : " 🟢")
+                : "";
               const isBest = tr.id === bestId;
               const isUsedInReport = (selMode === "best" && isBest) || selMode === tr.id;
               return `
-                <span class="trial-pill ${tr.id === activeTrial.id ? "is-selected" : ""} ${isBest ? "is-best" : ""}" data-antrial="${esc(tr.id)}" ${tIss.length ? `title="${esc(tIss.map((x) => x.text).join(" | "))}"` : ""}>
-                  <span>Forsøg #${i + 1}${isBest ? " ★ Bedst" : ""}${!isBest && isUsedInReport ? " ✓ Valgt" : ""}${tBadge} (${esc(tr.fileName || tr.label)})</span>
+                <span class="trial-pill ${tr.id === activeTrial.id ? "is-selected" : ""} ${isBest ? "is-best" : ""}" style="${isSkippedCrit && !test.qcApproved ? "border-color:#fca5a5;background:#fef2f2;" : ""}" data-antrial="${esc(tr.id)}" ${tIss.length ? `title="${esc(tIss.map((x) => x.text).join(" | "))}"` : `title="Teknisk rent forsøg"`}>
+                  <span>Forsøg #${i + 1}${isBest ? " ★ Bedst" : ""}${!isBest && isUsedInReport ? " ✓ Valgt" : ""}${isSkippedCrit ? " (Fravalgt)" : ""}${tBadge} (${esc(tr.fileName || tr.label)})</span>
                   <button type="button" class="tp-del" data-askdeltrial="${esc(tr.id)}" title="Slet denne kurve / dette forsøg">✕</button>
                 </span>
               `;
@@ -376,6 +346,22 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
               <input type="number" step="0.005" id="anCustomOnsetInp" class="compact-input" style="width:78px;" value="${esc(mk.onsetSec ?? "")}" />
               <button type="button" id="anAutoOnsetBtn" class="btn btn-secondary btn-xs">Auto-find t0</button>
             ` : ""}
+            ${sortedReclassTargets.length ? `
+              <div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:7px;background:#f8fafc;border:1px solid #cbd5e1;" title="Flyt og omkategorisér kurven til en anden testtype (genberegner automatisk faser &amp; nøgletal)">
+                <span style="font-size:11px;font-weight:800;color:#334155;white-space:nowrap;">⇄ Testtype:</span>
+                <select id="anMoveTargetModSel" class="select-input" style="width:auto;min-width:132px;height:25px;padding:1px 6px;font-size:11.3px;font-weight:700;">
+                  ${sortedReclassTargets.map((tm) => `<option value="${esc(tm.id)}" ${(suggestedMoveModId || (uiSelectedModId === "cmj_force" ? "sj_force" : uiSelectedModId === "sj_force" ? "cmj_force" : "")) === tm.id ? "selected" : ""}>${esc(tm.shortName || tm.name)}</option>`).join("")}
+                </select>
+                <button type="button" id="anMoveActiveTrialBtn" class="btn btn-secondary btn-xs" style="padding:2px 7px;" title="Flyt kun dette forsøg (#${activeTrialIdx + 1}) til den valgte testtype">
+                  Flyt #${activeTrialIdx + 1}
+                </button>
+                ${trials.length >= 2 ? `
+                  <button type="button" id="anMoveAllTrialsBtn" class="btn btn-ghost btn-xs" style="padding:2px 6px;font-weight:700;" title="Flyt alle ${trials.length} forsøg på dette kort til den valgte testtype">
+                    Alle (${trials.length})
+                  </button>
+                ` : ""}
+              </div>
+            ` : ""}
             <button type="button" id="anToggleRawDataBtn" class="btn ${uiShowRawData ? "btn-primary" : "btn-secondary"} btn-xs" title="Vis eller skjul alle rå målepunkter bag kurven">
               🔬 ${uiShowRawData ? "Skjul rådata" : `Rådata (${rawSeries.length} pkt)`}
             </button>
@@ -384,6 +370,13 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
             </button>
           </div>
         </div>
+
+        ${uiMoveNotice ? `
+          <div class="mb-10" style="padding:7px 12px;border-radius:8px;border:1px solid #86efac;background:#f0fdf4;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:700;color:#166534;">✓ ${esc(uiMoveNotice)}</span>
+            <button type="button" id="anDismissMoveNoticeBtn" class="btn btn-ghost btn-xs">✕</button>
+          </div>
+        ` : ""}
 
         ${pendingDeleteObj ? `
           <div class="mb-10" style="padding:9px 12px;border-radius:8px;border:1px solid #fca5a5;background:#fef2f2;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -407,11 +400,16 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
                 ${activeTrialIssues.map((iss) => `<div>${iss.severity === "critical" ? "🔴" : "🟡"} ${esc(iss.text)}</div>`).join("")}
               </div>
             </div>
-            <div class="btn-group" style="flex-shrink:0;align-self:center;">
+            <div class="btn-group" style="flex-shrink:0;align-self:center;flex-wrap:wrap;">
+              ${suggestedMoveModDef ? `
+                <button type="button" id="anSmartMoveSuggestedBtn" data-targetmod="${esc(suggestedMoveModDef.id)}" class="btn btn-primary btn-xs" style="background:#0284c7;" title="Flyt Forsøg #${activeTrialIdx + 1} direkte til ${esc(suggestedMoveModDef.name)} og genberegn">
+                  ⇄ Skift til ${esc(suggestedMoveModDef.shortName || suggestedMoveModDef.name)}
+                </button>
+              ` : ""}
               ${hasStaleImtpZero ? `
                 <button type="button" id="anSyncRecomputeBtn" class="btn btn-primary btn-xs">🔄 Opdatér &amp; gem nøgletal</button>
               ` : kind !== "dj" ? `
-                <button type="button" id="anBannerAutoT0Btn" class="btn btn-primary btn-xs">🎯 Auto-find t0</button>
+                <button type="button" id="anBannerAutoT0Btn" class="btn btn-secondary btn-xs">🎯 Auto-find t0</button>
               ` : ""}
               <button type="button" id="anApproveQcBtn" class="btn btn-secondary btn-xs" title="Markér testens kurve/måling som gennemset og godkendt">✓ Godkend i QC</button>
             </div>
@@ -486,12 +484,15 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
             <table class="data-table" style="margin:0;">
               <thead style="position:sticky;top:0;background:#f8fafc;z-index:2;">
                 <tr>
-                  <th style="width:65px;">#</th>
-                  <th>Tid (s)</th>
-                  <th>Filtreret Fz (N)</th>
-                  <th>Rå Fz (N)</th>
-                  ${kind !== "imtp" ? `<th>Hastighed (m/s)</th><th>Power (W)</th>` : ""}
-                  <th>Markør / Fase</th>
+                  <th class="th-2line" style="width:58px;"><span class="th-2line-title">#</span><span class="th-2line-unit">pkt</span></th>
+                  <th class="th-2line"><span class="th-2line-title">Tid</span><span class="th-2line-unit">s</span></th>
+                  <th class="th-2line"><span class="th-2line-title">Filtreret Fz</span><span class="th-2line-unit">N</span></th>
+                  <th class="th-2line"><span class="th-2line-title">Rå Fz</span><span class="th-2line-unit">N</span></th>
+                  ${kind !== "imtp" ? `
+                    <th class="th-2line"><span class="th-2line-title">Hastighed</span><span class="th-2line-unit">m/s</span></th>
+                    <th class="th-2line"><span class="th-2line-title">Power</span><span class="th-2line-unit">W</span></th>
+                  ` : ""}
+                  <th class="th-2line"><span class="th-2line-title">Markør / Fase</span><span class="th-2line-unit">&nbsp;</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -539,13 +540,36 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     <div class="card">
       <div class="card-header"><h2>📋 Alle analyserede nøgletal pr. forsøg (${esc(activeEntry.modDef?.shortName || uiSelectedModId)})</h2></div>
       <div class="card-body table-responsive">
-        <table class="data-table">
+        <table class="data-table trials-summary-table">
           <thead>
             <tr>
-              <th>Forsøg</th>
-              ${(activeEntry.modDef?.fields || []).filter((f) => f.key !== "dsi_ratio").map((f) => `<th>${esc(f.label)}</th>`).join("")}
-              ${kind === "imtp" ? `<th>Dyk før t0 (N)</th>` : ""}
-              <th style="width:120px;text-align:right;">Handling</th>
+              <th class="th-2line">
+                <span class="th-2line-title">Forsøg</span>
+                <span class="th-2line-unit">.acp-fil</span>
+              </th>
+              ${(activeEntry.modDef?.fields || []).filter((f) => f.key !== "dsi_ratio").map((f) => {
+                const hp = splitFieldHeaderParts(f);
+                return `
+                  <th class="th-2line" title="${esc(hp.fullLabel)}">
+                    <span class="th-2line-title">${esc(hp.title)}</span>
+                    <span class="th-2line-unit">${hp.unit ? esc(hp.unit) : "&nbsp;"}</span>
+                  </th>
+                `;
+              }).join("")}
+              ${kind === "imtp" ? `
+                <th class="th-2line" title="Nedadgående bevægelse før træk-start t0 i Newton og % af kropsvægt">
+                  <span class="th-2line-title">Dyk før t0</span>
+                  <span class="th-2line-unit">N (% KV)</span>
+                </th>
+              ` : ""}
+              <th class="th-2line">
+                <span class="th-2line-title">Kvalitet</span>
+                <span class="th-2line-unit">QC-status</span>
+              </th>
+              <th class="th-2line" style="width:86px;text-align:right;">
+                <span class="th-2line-title">Handling</span>
+                <span class="th-2line-unit">&nbsp;</span>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -558,22 +582,44 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
               const dipVal = kind === "imtp" ? (typeof tmk.prePullDipN === "number" ? tmk.prePullDipN : measureImtpTrialPrePullDip(tr).dipN) : 0;
               return `
                 <tr style="${tr.id === activeTrial.id ? "background:#f0f9ff;font-weight:700;" : ""}">
-                  <td>
-                    <button type="button" class="btn btn-ghost btn-xs" data-antrial="${esc(tr.id)}" style="font-weight:800;padding:1px 6px;">#${idx + 1}</button>
-                    ${isBest ? `<span class="badge badge-success">★ Bedst</span>` : ""}
-                    ${!isBest && isChosen ? `<span class="badge badge-neutral">✓ Valgt</span>` : ""}
-                    <span class="help-text">${esc(tr.fileName || "")}</span>
+                  <td style="max-width:190px;">
+                    <div style="display:flex;align-items:center;gap:4px;white-space:nowrap;">
+                      <button type="button" class="btn btn-ghost btn-xs" data-antrial="${esc(tr.id)}" style="font-weight:800;padding:1px 6px;">#${idx + 1}</button>
+                      ${isBest ? `<span class="badge badge-success">★ Bedst</span>` : ""}
+                      ${!isBest && isChosen ? `<span class="badge badge-neutral">✓ Valgt</span>` : ""}
+                    </div>
+                    ${tr.fileName ? `<div class="help-text" style="font-size:10.5px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;" title="${esc(tr.fileName)}">${esc(tr.fileName)}</div>` : ""}
                   </td>
                   ${(activeEntry.modDef?.fields || []).filter((f) => f.key !== "dsi_ratio").map((f) => {
                     const v = tm[f.key];
-                    return `<td class="mono">${v !== undefined && v !== null ? Number(v).toFixed(f.dec ?? 1).replace(".", ",") : "–"}</td>`;
+                    return `<td class="mono" style="white-space:nowrap;">${v !== undefined && v !== null ? Number(v).toFixed(f.dec ?? 1).replace(".", ",") : "–"}</td>`;
                   }).join("")}
-                  ${kind === "imtp" ? `
-                    <td class="mono" style="${dipVal >= 75 ? "color:#dc2626;font-weight:800;" : dipVal >= 25 ? "color:#b45309;font-weight:800;" : "color:#64748b;"}">
-                      ${dipVal >= 1 ? `-${fmtDaNum(dipVal, 0)} N` : "0 N"}
-                    </td>
-                  ` : ""}
-                  <td style="text-align:right;">
+                  ${kind === "imtp" ? (() => {
+                    const refN = Math.max(380, bw * 9.81);
+                    const pctBw = dipVal > 0 ? (dipVal / refN) * 100 : 0;
+                    const isCritD = dipVal >= Math.max(95, refN * 0.125);
+                    const isWarnD = !isCritD && dipVal >= Math.max(30, refN * 0.045);
+                    return `
+                      <td class="mono" style="white-space:nowrap;${isCritD ? "color:#dc2626;font-weight:800;" : isWarnD ? "color:#b45309;font-weight:800;" : "color:#64748b;"}">
+                        ${dipVal >= 1 ? `-${fmtDaNum(dipVal, 0)} N (${fmtDaNum(pctBw, 0)} %)` : "0 N"}
+                      </td>
+                    `;
+                  })() : ""}
+                  <td style="white-space:nowrap;">
+                    ${(() => {
+                      const rowIss = trialIssuesMap.get(tr.id) || [];
+                      const rowCrit = rowIss.some((x) => x.severity === "critical");
+                      const rowSkip = selMode === "best" && skippedCritIds.has(tr.id);
+                      if (rowCrit) {
+                        return `<span class="badge badge-error" title="${esc(rowIss.map((x) => x.text).join(" | "))}">${rowSkip ? "🔴 Fravalgt" : "🔴 Protokolfejl"}</span>`;
+                      }
+                      if (rowIss.length) {
+                        return `<span class="badge badge-warning" title="${esc(rowIss.map((x) => x.text).join(" | "))}">🟡 Bemærkning</span>`;
+                      }
+                      return `<span class="badge badge-success">🟢 Godkendt</span>`;
+                    })()}
+                  </td>
+                  <td style="text-align:right;white-space:nowrap;">
                     <div class="btn-group" style="justify-content:flex-end;">
                       ${!isChosen && trials.length >= 2 ? `<button type="button" class="btn btn-secondary btn-xs" data-usetrial="${esc(tr.id)}" title="Brug dette forsøg som gældende testresultat">Brug</button>` : ""}
                       <button type="button" class="btn btn-danger btn-xs" data-askdeltrial="${esc(tr.id)}" title="Slet dette forsøg">🗑</button>
@@ -589,6 +635,69 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
   `;
 
   const rerender = () => renderAnalysisView({ container, state, athlete, test, onMutate });
+
+  const executeReclassifyTrials = (targetModId, trialIdsToMove) => {
+    if (!targetModId || targetModId === uiSelectedModId) return;
+    const fromDef = activeEntry.modDef;
+    const toDef = getModuleById(targetModId, state.labSettings);
+    const res = moveForceTrialsToModule({
+      state,
+      athlete,
+      test,
+      fromModId: uiSelectedModId,
+      toModId: targetModId,
+      trialIds: trialIdsToMove
+    });
+    if (!res.ok) return;
+    pendingDeleteTrialId = null;
+    uiShowRawData = false;
+    const fromName = fromDef?.shortName || fromDef?.name || uiSelectedModId;
+    const toName = toDef?.shortName || toDef?.name || targetModId;
+    uiMoveNotice = res.movedCount === 1
+      ? `Flyttede 1 forsøg fra ${fromName} → ${toName} og genberegnede faser & nøgletal.`
+      : `Flyttede ${res.movedCount} forsøg fra ${fromName} → ${toName} og genberegnede faser & nøgletal.`;
+    // Hvis vi flyttede alle forsøg (eller kildemodulet nu er tomt), hop direkte over på målmodulet og vis det flyttede forsøg!
+    if (res.sourceEmpty || res.movedCount >= trials.length) {
+      uiSelectedModId = targetModId;
+      uiSelectedTrialId = res.newTrialIds[0] || null;
+    } else {
+      uiSelectedTrialId = test.trialsByModule?.[uiSelectedModId]?.trials?.[0]?.id || null;
+    }
+    onMutate({ athlete, syncMeta: true, rerender: true });
+  };
+
+  const dismissNoticeBtn = container.querySelector("#anDismissMoveNoticeBtn");
+  if (dismissNoticeBtn) {
+    dismissNoticeBtn.onclick = () => {
+      uiMoveNotice = "";
+      rerender();
+    };
+  }
+
+  const moveActiveBtn = container.querySelector("#anMoveActiveTrialBtn");
+  if (moveActiveBtn) {
+    moveActiveBtn.onclick = () => {
+      const targetMod = container.querySelector("#anMoveTargetModSel")?.value;
+      if (targetMod) executeReclassifyTrials(targetMod, [activeTrial.id]);
+    };
+  }
+
+  const moveAllBtn = container.querySelector("#anMoveAllTrialsBtn");
+  if (moveAllBtn) {
+    moveAllBtn.onclick = () => {
+      const targetMod = container.querySelector("#anMoveTargetModSel")?.value;
+      if (targetMod) executeReclassifyTrials(targetMod, trials.map((t) => t.id));
+    };
+  }
+
+  const smartMoveBtn = container.querySelector("#anSmartMoveSuggestedBtn");
+  if (smartMoveBtn) {
+    smartMoveBtn.onclick = () => {
+      const targetMod = smartMoveBtn.dataset.targetmod;
+      if (targetMod) executeReclassifyTrials(targetMod, [activeTrial.id]);
+    };
+  }
+
 
   const executeDeleteTrial = (delId) => {
     const modObj = test.trialsByModule?.[uiSelectedModId];
@@ -643,6 +752,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
       uiSelectedTrialId = null;
       uiRawShowAll = false;
       pendingDeleteTrialId = null;
+      uiMoveNotice = "";
       rerender();
     };
   });
@@ -856,7 +966,7 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     svgEl.onclick = (e) => {
       const rect = svgEl.getBoundingClientRect();
       const vbW = Number(svgEl.dataset.width) || 860;
-      const padL = Number(svgEl.dataset.padl) || 56;
+      const padL = Number(svgEl.dataset.padl) || 74;
       const plotW = Number(svgEl.dataset.plotw) || 750;
       const tMin = Number(svgEl.dataset.tmin) || 0;
       const tMax = Number(svgEl.dataset.tmax) || 4;
