@@ -33,8 +33,8 @@ import {
   upsertPlannedRoundOnTeam,
   syncTeamPlannedRoundsForAllTags,
   uid
-} from "./storage.js?v=69";
-import { installGlobalFocusGuard } from "./focus-guard.js?v=69";
+} from "./storage.js?v=70";
+import { installGlobalFocusGuard } from "./focus-guard.js?v=70";
 import {
   loadCloudConfig,
   saveCloudConfig,
@@ -55,24 +55,25 @@ import {
   unmarkAthleteDeleted,
   signInWithGoogle,
   signOutFromGoogle
-} from "./cloud-sync.js?v=69";
+} from "./cloud-sync.js?v=70";
 import {
   isIpadHelperMode,
   initIpadHelperMode,
   openHostIpadQrModal,
   cleanupExpiredLiveCaptures,
   buildFirestoreSecurityRulesSnippet
-} from "./ipad-helper.js?v=69";
+} from "./ipad-helper.js?v=70";
 
-import { renderDataView } from "./views/data-view.js?v=69";
-import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=69";
-import { renderProfileView } from "./views/profile-view.js?v=69";
-import { renderOverviewReportView } from "./views/overview-report-view.js?v=69";
-import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=69";
-import { mergeAthletesInState } from "./ezejump-importer.js?v=69";
-import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=69";
-import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=69";
-import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=69";
+import { renderDataView } from "./views/data-view.js?v=70";
+import { renderAnalysisView, setAnalysisFocusModule } from "./views/analysis-view.js?v=70";
+import { renderProfileView } from "./views/profile-view.js?v=70";
+import { renderOverviewReportView } from "./views/overview-report-view.js?v=70";
+import { renderTeamsFloorView, openTeamsMergeForTeam, openTeamImportDrawer } from "./views/teams-floor-view.js?v=70";
+import { mergeAthletesInState } from "./ezejump-importer.js?v=70";
+import { renderLabAnalyticsView, setLabPageMode } from "./views/lab-analytics-view.js?v=70";
+import { renderTestsHubView, setTestsHubActiveTeam } from "./views/tests-hub-view.js?v=70";
+import { renderUsersView, setUsersViewTeamFilter, clearUsersFromTeamsFlag } from "./views/users-view.js?v=70";
+import { initAccuPowerBridge } from "./accupower-bridge.js?v=70";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -875,6 +876,13 @@ function setupSettingsAndCloudModal() {
     state.labSettings.showExamples = e.target.checked;
     persistAndSync({ rerender: true });
   };
+  const accuBridgeToggle = document.getElementById("settingsEnableAccuPowerBridgeToggle");
+  if (accuBridgeToggle) {
+    accuBridgeToggle.onchange = (e) => {
+      state.labSettings.enableAccuPowerBridge = e.target.checked;
+      persistAndSync({ syncMeta: true, rerender: true });
+    };
+  }
   document.getElementById("brandLogoFileInput").onchange = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1141,6 +1149,8 @@ function refreshSettingsModalUi() {
   document.getElementById("brandOrgNameInp").value = state.labSettings?.branding?.orgName || "";
   document.getElementById("brandShowLogoToggle").checked = state.labSettings?.branding?.showLogoOnReport !== false;
   document.getElementById("settingsShowExamplesToggle").checked = state.labSettings?.showExamples !== false;
+  const accuToggleEl = document.getElementById("settingsEnableAccuPowerBridgeToggle");
+  if (accuToggleEl) accuToggleEl.checked = state.labSettings?.enableAccuPowerBridge !== false;
 
   const prevImg = document.getElementById("brandLogoPreviewImg");
   const hint = document.getElementById("brandLogoEmptyHint");
@@ -1500,7 +1510,7 @@ async function bootCloud() {
   cleanupExpiredLiveCaptures();
 }
 
-const CURRENT_APP_VERSION = "v69";
+const CURRENT_APP_VERSION = "v70";
 
 function showTemporaryAppToast(htmlMsg, { bg = "#0f1d2d", border = "#22c55e", durationMs = 5200 } = {}) {
   const existing = document.getElementById("appConfirmToast");
@@ -1641,7 +1651,7 @@ function registerPwaServiceWorker() {
   }
 
   if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-  navigator.serviceWorker.register("./sw.js?v=69", { updateViaCache: "none" }).then((reg) => {
+  navigator.serviceWorker.register("./sw.js?v=70", { updateViaCache: "none" }).then((reg) => {
     reg.update().catch(() => {});
     const showUpdateToast = () => {
       if (document.getElementById("pwaUpdateToast")) return;
@@ -1936,6 +1946,41 @@ function registerPwaServiceWorker() {
         : "<strong>🟢 Internetforbindelse genoprettet</strong>",
       { border: "#22c55e", durationMs: 4500 }
     );
+  });
+
+  initAccuPowerBridge({
+    getState: () => state,
+    getFallbackAthleteAndTest: () => {
+      const ath = getActiveAthlete();
+      const tst = getActiveTest(ath);
+      return { athlete: ath, test: tst };
+    },
+    onTrialSaved: ({ athlete: savedAth, test: savedTest, moduleLabel, savedTrial, rawTrial }) => {
+      persistAndSync({ athlete: savedAth, syncMeta: true, rerender: true });
+
+      const athName = esc(savedAth?.profile?.name || "Udøver");
+      const modName = esc(moduleLabel || "Kraftplatform");
+      const primTxt = rawTrial?.primaryMetricFormatted
+        ? ` — <strong>${esc(rawTrial.primaryMetricLabel ? `${rawTrial.primaryMetricLabel}: ` : "")}${esc(rawTrial.primaryMetricFormatted)}</strong>`
+        : "";
+      const qStatus = rawTrial?.quality?.status || "ok";
+      const qIssues = Array.isArray(rawTrial?.quality?.issues) ? rawTrial.quality.issues : [];
+      const issueSummary = qIssues.map((x) => x?.text).filter(Boolean).join(" · ");
+
+      if (qStatus && qStatus !== "ok") {
+        const isErr = qStatus === "error";
+        showTemporaryAppToast(
+          `<strong>${isErr ? "🔴" : "🟡"} Modtog ${modName} (${esc(savedTrial?.label || "Forsøg")}) for ${athName}</strong>${primTxt}` +
+          (issueSummary ? `<br><span style="font-size:12px;opacity:0.95;">⚠️ Kvalitetstjek: ${esc(issueSummary)}</span>` : ` <span style="font-size:12px;">(Kvalitet: ${esc(qStatus)})</span>`),
+          { border: isErr ? "#ef4444" : "#f59e0b", durationMs: 8000 }
+        );
+      } else {
+        showTemporaryAppToast(
+          `<strong>✓ Modtog ${modName} (${esc(savedTrial?.label || "Forsøg")}) fra AccuPower Lab</strong> for ${athName}${primTxt}`,
+          { border: "#22c55e", durationMs: 5500 }
+        );
+      }
+    }
   });
 
   syncNetworkAndCloudUi();

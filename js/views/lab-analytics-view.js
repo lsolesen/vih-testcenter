@@ -2,14 +2,14 @@
 // 1. Hold- & Disciplin-sammenligning (Test A vs. Test B, Gennemsnit ± SD, Median, Parret Fremgang & Effektstørrelse Cohen's d, Spaghetti-udviklingskurve, Absolut & Relativt Podium + Komplet Sammenlignings-Matrix med CSV/Excel-eksport!)
 // 2. Tværgående Ranglister & Interaktivt Scatterplot (med disciplin- og holdfilter!)
 // 3. "🔬 Udstyr" (Udstyr, Tester-overblik & Outlier-kvalitetstjek)
-import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, normalizeNestedTagPath, tagMatchesFilterOrScope, buildHierarchicalTagOptions, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=69";
-import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
+import { getAllTestModules, getModuleById, getDisciplineById, getEffectiveTeamCategory, normalizeNestedTagPath, tagMatchesFilterOrScope, buildHierarchicalTagOptions, evaluateAthleteQcAnomalies, DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES } from "../storage.js?v=70";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=70";
 import {
   renderScatterPlotSvg,
   renderTeamTrajectorySvg,
   renderTeamImprovementBarsSvg,
   renderDistributionBellSvg
-} from "../charts-svg.js?v=69";
+} from "../charts-svg.js?v=70";
 
 let labMode = "cross"; // 'cross' | 'qc'
 let crossSubTab = "team_compare"; // 'team_compare' | 'leaderboards_scatter'

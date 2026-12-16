@@ -3,8 +3,8 @@ import {
   getAllTestModules,
   getDisciplineById,
   STATIC_DEFAULT_LOGO_CANDIDATES
-} from "../storage.js?v=69";
-import { renderMiniSparkBars } from "../charts-svg.js?v=69";
+} from "../storage.js?v=70";
+import { renderMiniSparkBars } from "../charts-svg.js?v=70";
 
 let reportCompareMode = "first_to_last"; // 'first_to_last' | 'prev_to_last'
 let excludedTestIds = new Set();

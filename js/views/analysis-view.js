@@ -1,8 +1,9 @@
 // js/views/analysis-view.js — Interaktiv Kraftplatform-analyse med visuelle streger, kurvesletning, rådata-tabel & CSV-eksport
-import { getModuleById, getAllTestModules, splitFieldHeaderParts, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip, moveForceTrialsToModule, recordTrialTombstone, recordClearedMetricStamp } from "../storage.js?v=69";
-import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "../acp-parser.js?v=69";
-import { renderForceCurveSvg } from "../charts-svg.js?v=69";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=69";
+import { getModuleById, getAllTestModules, splitFieldHeaderParts, recomputeTestSessionMetrics, getTestQcEntry, evaluateTrialSpreadOutliers, measureImtpTrialPrePullDip, moveForceTrialsToModule, recordTrialTombstone, recordClearedMetricStamp } from "../storage.js?v=70";
+import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "../acp-parser.js?v=70";
+import { renderForceCurveSvg } from "../charts-svg.js?v=70";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=70";
+import { isAccuPowerBridgeEnabled, openAccuPowerLabPopup } from "../accupower-bridge.js?v=70";
 
 let uiSelectedModId = null;
 let uiSelectedTrialId = null;
@@ -286,7 +287,12 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
         </div>
 
         <div class="btn-group">
-          <button type="button" id="anShowResultIpadQrBtn" class="btn btn-primary btn-xs" style="padding:5px 10px;" title="Scan med iPad ved kraftplatformen for at vise udøverens seneste kurve, streger & scoreboard">
+          ${isAccuPowerBridgeEnabled(state.labSettings) ? `
+            <button type="button" id="anOpenAccuPowerLabBtn" class="btn btn-primary btn-xs" style="padding:5px 10px;background:#0284c7;" title="Åbn AccuPower Lab og optag et nyt forsøg direkte for ${esc(athlete.profile.name)}">
+              ⚡ Mål på kraftplatform
+            </button>
+          ` : ""}
+          <button type="button" id="anShowResultIpadQrBtn" class="btn btn-secondary btn-xs" style="padding:5px 10px;" title="Scan med iPad ved kraftplatformen for at vise udøverens seneste kurve, streger & scoreboard">
             📺 Vis på Resultat-iPad (QR)
           </button>
           ${kind !== "imtp" ? `
@@ -732,6 +738,20 @@ export function renderAnalysisView({ container, state, athlete, test, onMutate }
     recomputeTestSessionMetrics(test, state.labSettings);
     onMutate({ athlete, syncMeta: true, rerender: true });
   };
+
+  const anAccuBtn = container.querySelector("#anOpenAccuPowerLabBtn");
+  if (anAccuBtn) {
+    anAccuBtn.onclick = () => {
+      openAccuPowerLabPopup({
+        state,
+        athlete,
+        test,
+        moduleId: uiSelectedModId,
+        autoArm: false,
+        onBlocked: () => alert("Browseren blokerede popup-vinduet. Tillad popups for denne side for at åbne AccuPower Lab.")
+      });
+    };
+  }
 
   const resQrBtn = container.querySelector("#anShowResultIpadQrBtn");
   if (resQrBtn) {

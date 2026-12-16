@@ -19,12 +19,13 @@ import {
   recordClearedMetricStamp,
   clearFieldTombstoneOnSet,
   uid
-} from "../storage.js?v=69";
-import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=69";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
-import { attachDragSort } from "../dnd-sortable.js?v=69";
-import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=69";
-import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=69";
+} from "../storage.js?v=70";
+import { parseAcpFileText, encodeCompactSeries, validateAcpForTargetModule } from "../acp-parser.js?v=70";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=70";
+import { attachDragSort } from "../dnd-sortable.js?v=70";
+import { renderTesterComboHtml, wireTesterCombo } from "../tester-combo.js?v=70";
+import { openSingleResultIpadQrModal } from "../forceplate-live.js?v=70";
+import { isAccuPowerBridgeEnabled, openAccuPowerLabPopup } from "../accupower-bridge.js?v=70";
 
 let jrPickLegs = "both";
 let jrPickArms = "two";
@@ -430,7 +431,12 @@ export function renderDataView({
         <span class="help-text" style="margin-left:6px;">Træk 1 eller flere AccuPower-filer herind (IMTP, CMJ, Abalakov, Squat Jump &amp; Drop Jump).</span>
       </div>
       <div class="btn-group">
-        <label class="btn btn-primary btn-xs" style="cursor:pointer;padding:6px 11px;">
+        ${isAccuPowerBridgeEnabled(state.labSettings) ? `
+          <button type="button" class="btn btn-primary btn-xs open-accupower-lab-btn" data-modid="${esc(activeModIds.find((id) => ["imtp", "cmj_force", "abalakov_force", "sj_force", "dj_force"].includes(id)) || "cmj_force")}" style="padding:6px 11px;background:#0284c7;" title="Åbn AccuPower Lab (vih-accupower) og modtag målinger direkte på ${esc(athlete.profile.name)}">
+            ⚡ Mål på kraftplatform
+          </button>
+        ` : ""}
+        <label class="btn ${isAccuPowerBridgeEnabled(state.labSettings) ? "btn-secondary" : "btn-primary"} btn-xs" style="cursor:pointer;padding:6px 11px;">
           📂 Vælg .acp / .acp2 filer
           <input id="universalAcpFileInput" type="file" accept=".acp,.acp2,.txt,.tsv" multiple hidden />
         </label>
@@ -715,11 +721,18 @@ export function renderDataView({
                 : `
                   ${mod.supportsAcp ? `
                     <div class="acp-dropzone" data-dropmod="${esc(mod.id)}">
-                      <span class="help-text" style="font-size:11.5px;">📥 Træk 1 eller flere <code>.acp</code>-filer herind — eller klik gentagne gange for at tilføje forsøg (${acpTrials.length} forsøg indlæst)</span>
-                      <label class="btn btn-secondary btn-xs" style="cursor:pointer;">
-                        ${acpTrials.length ? "+ Tilføj flere .acp-forsøg" : "+ Upload .acp-forsøg"}
-                        <input type="file" class="mod-acp-input" data-modid="${esc(mod.id)}" accept=".acp,.acp2,.txt" multiple hidden />
-                      </label>
+                      <span class="help-text" style="font-size:11.5px;">📥 Træk 1 eller flere <code>.acp</code>-filer herind — eller mål direkte i AccuPower Lab (${acpTrials.length} forsøg indlæst)</span>
+                      <div class="btn-group" style="flex-shrink:0;">
+                        ${isAccuPowerBridgeEnabled(state.labSettings) ? `
+                          <button type="button" class="btn btn-primary btn-xs open-accupower-lab-btn" data-modid="${esc(mod.id)}" style="background:#0284c7;" title="Åbn AccuPower Lab for ${esc(athlete.profile.name)} (${esc(mod.name)})">
+                            ⚡ Mål på kraftplatform
+                          </button>
+                        ` : ""}
+                        <label class="btn btn-secondary btn-xs" style="cursor:pointer;">
+                          ${acpTrials.length ? "+ Tilføj .acp-forsøg" : "+ Upload .acp-forsøg"}
+                          <input type="file" class="mod-acp-input" data-modid="${esc(mod.id)}" accept=".acp,.acp2,.txt" multiple hidden />
+                        </label>
+                      </div>
                     </div>
                   ` : ""}
 
@@ -1639,6 +1652,22 @@ export function renderDataView({
       e.preventDefault();
       dz.classList.remove("is-dragover");
       ingestAcpFiles(e.dataTransfer.files, dz.dataset.dropmod);
+    };
+  });
+
+  container.querySelectorAll(".open-accupower-lab-btn").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const modId = btn.dataset.modid || "cmj_force";
+      openAccuPowerLabPopup({
+        state,
+        athlete,
+        test,
+        moduleId: modId,
+        autoArm: false,
+        onBlocked: () => alert("Browseren blokerede popup-vinduet. Tillad popups for denne side for at åbne AccuPower Lab.")
+      });
     };
   });
 

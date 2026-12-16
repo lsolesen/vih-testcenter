@@ -28,13 +28,13 @@ import {
   tagMatchesFilterOrScope,
   buildHierarchicalTagOptions,
   uid
-} from "../storage.js?v=69";
-import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
-import { attachDragSort } from "../dnd-sortable.js?v=69";
-import { openForcePlateLiveArena } from "../forceplate-live.js?v=69";
-import { openBatchFeedbackModal } from "./overview-report-view.js?v=69";
-import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=69";
+} from "../storage.js?v=70";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=70";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=70";
+import { attachDragSort } from "../dnd-sortable.js?v=70";
+import { openForcePlateLiveArena } from "../forceplate-live.js?v=70";
+import { openBatchFeedbackModal } from "./overview-report-view.js?v=70";
+import { renderTesterComboHtml, wireTesterCombo, registerTesterInSettings } from "../tester-combo.js?v=70";
 import {
   parseDelimitedCsvMatrix,
   parseTeamResultMatrix,
@@ -46,7 +46,7 @@ import {
   isoDateToShortDanishRoundLabel,
   applyParsedImportToTeamRound,
   findTeamMergeSuggestions
-} from "../ezejump-importer.js?v=69";
+} from "../ezejump-importer.js?v=70";
 
 let filterTeamCat = ""; // '' | 'VIH' | 'VIES' | 'Gymnasium' | 'Ekstern' | '__none__'
 let filterDiscId = "";

@@ -1,12 +1,13 @@
 // js/forceplate-live.js — Kraftplatform Live-vindue & Resultat-iPad Scoreboard (v13)
 // Styrer kraftplatform-tests simpelt fra PC'en (vælg person -> åbn .acp-fil -> se kurve med streger + scoreboard)
 // og synkroniserer live til en Resultat-iPad ved platformen, hvor udøveren kan vælge sig selv, rette vægt/højde, se sit seneste resultat & kurve samt se køen af næste løftere!
-import { generateQrSvg } from "./qr-svg.js?v=69";
-import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=69";
-import { getModuleById, recomputeTestSessionMetrics, recordTrialTombstone, recordClearedMetricStamp, uid } from "./storage.js?v=69";
-import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=69";
-import { renderForceCurveSvg } from "./charts-svg.js?v=69";
-import { LIVE_COLLECTION } from "./ipad-helper.js?v=69";
+import { generateQrSvg } from "./qr-svg.js?v=70";
+import { getFirestoreForLiveCapture } from "./cloud-sync.js?v=70";
+import { getModuleById, recomputeTestSessionMetrics, recordTrialTombstone, recordClearedMetricStamp, uid } from "./storage.js?v=70";
+import { parseAcpFileText, encodeCompactSeries, analyzeForceTrial, validateAcpForTargetModule } from "./acp-parser.js?v=70";
+import { renderForceCurveSvg } from "./charts-svg.js?v=70";
+import { LIVE_COLLECTION } from "./ipad-helper.js?v=70";
+import { isAccuPowerBridgeEnabled, openAccuPowerLabPopup, syncAccuPowerPopupIfOpen } from "./accupower-bridge.js?v=70";
 
 const FP_SESSIONS_KEY = "force_fp_live_sessions_v1";
 const PUBLIC_BASE_URL_KEY = "force_ipad_public_base_url";
@@ -599,7 +600,12 @@ export function openForcePlateLiveArena({
                 </div>
 
                 <div class="btn-group">
-                  <label class="btn btn-primary" style="cursor:pointer;background:#0284c7;font-size:14px;padding:9px 16px;box-shadow:0 4px 14px rgba(2,132,199,0.4);">
+                  ${isAccuPowerBridgeEnabled(state.labSettings) ? `
+                    <button type="button" id="fpOpenAccuPowerBtn" class="btn btn-primary" style="background:#0284c7;font-size:14px;padding:9px 16px;box-shadow:0 4px 14px rgba(2,132,199,0.4);">
+                      ⚡ Mål på kraftplatform
+                    </button>
+                  ` : ""}
+                  <label class="btn ${isAccuPowerBridgeEnabled(state.labSettings) ? "btn-secondary" : "btn-primary"}" style="cursor:pointer;${isAccuPowerBridgeEnabled(state.labSettings) ? "" : "background:#0284c7;box-shadow:0 4px 14px rgba(2,132,199,0.4);"}font-size:14px;padding:9px 15px;">
                     📂 Åbn .acp-fil for ${esc((curAth.profile?.name || "").split(" ")[0])}
                     <input id="fpArenaAcpFileInput" type="file" accept=".acp,.acp2,.txt" multiple hidden />
                   </label>
@@ -685,6 +691,39 @@ export function openForcePlateLiveArena({
         const nb = backdrop.querySelector("#arenaQrBaseInp").value.trim();
         if (nb) localStorage.setItem(PUBLIC_BASE_URL_KEY, nb);
         renderArena();
+      };
+    }
+
+    const handleArenaAccuTrialSaved = async ({ savedTrial }) => {
+      if (backdrop.classList.contains("hidden")) return;
+      if (savedTrial?.id) selectedTrialId = savedTrial.id;
+      if (liveCloudActive) await pushLiveBoardToCloud();
+      renderArena();
+    };
+
+    // Hold AccuPower Lab synkroniseret med den aktive løfter på platformen, hvis popup'en allerede er åben
+    syncAccuPowerPopupIfOpen({
+      state,
+      athlete: curAth,
+      test: curTest || ensureAthleteRoundTest(curAth),
+      moduleId,
+      autoArm: false,
+      onArenaTrialSaved: handleArenaAccuTrialSaved
+    });
+
+    const fpAccuBtn = backdrop.querySelector("#fpOpenAccuPowerBtn");
+    if (fpAccuBtn) {
+      fpAccuBtn.onclick = () => {
+        const t = ensureAthleteRoundTest(curAth);
+        openAccuPowerLabPopup({
+          state,
+          athlete: curAth,
+          test: t,
+          moduleId,
+          autoArm: false,
+          onArenaTrialSaved: handleArenaAccuTrialSaved,
+          onBlocked: () => alert("Browseren blokerede popup-vinduet. Tillad popups for denne side for at åbne AccuPower Lab.")
+        });
       };
     }
 

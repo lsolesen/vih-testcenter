@@ -2,9 +2,9 @@
 // - Filter på Hold, Kategori (fx Højskoleelev / Efterskoleelev), Køn & Søg
 // - Rigtige Hold/Tag-chips med × og "+ Hold ▾" popover-vælger (aldrig afskårne tekstbokse!)
 // - Fungerende "← Tilbage til Hold"-knap + genvej til at importere deltagere på holdet
-import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, normalizeNestedTagPath, getNestedTagAncestors, tagMatchesFilterOrScope, buildHierarchicalTagOptions, previewRenameTagAcrossWorkspace, renameTagAcrossWorkspace, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=69";
-import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=69";
-import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=69";
+import { DEFAULT_CATEGORIES, DEFAULT_TEAM_CATEGORIES, getEffectiveTeamCategory, parseAthleteTags, normalizeNestedTagPath, getNestedTagAncestors, tagMatchesFilterOrScope, buildHierarchicalTagOptions, previewRenameTagAcrossWorkspace, renameTagAcrossWorkspace, syncTeamPlannedRoundsForAllTags } from "../storage.js?v=70";
+import { renderTagPickerHtml, wireTagPicker } from "../tag-picker.js?v=70";
+import { captureCurrentFocusBeforeRender, restorePendingFocus } from "../focus-guard.js?v=70";
 
 let showArchivedMode = false;
 let userSearch = "";

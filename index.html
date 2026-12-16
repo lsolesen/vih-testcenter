@@ -14,11 +14,11 @@
   <link rel="apple-touch-icon" href="assets/pwa-icon.svg" />
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
-  <link rel="stylesheet" href="css/base.css?v=69" />
-  <link rel="stylesheet" href="css/layout.css?v=69" />
-  <link rel="stylesheet" href="css/components.css?v=69" />
-  <link rel="stylesheet" href="css/charts.css?v=69" />
-  <link rel="stylesheet" href="css/feedback-print.css?v=69" media="all" />
+  <link rel="stylesheet" href="css/base.css?v=70" />
+  <link rel="stylesheet" href="css/layout.css?v=70" />
+  <link rel="stylesheet" href="css/components.css?v=70" />
+  <link rel="stylesheet" href="css/charts.css?v=70" />
+  <link rel="stylesheet" href="css/feedback-print.css?v=70" media="all" />
   <!-- SheetJS for CSV / Excel team roster import & html2canvas for PNG export -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js" defer></script>
@@ -277,7 +277,7 @@
         <div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <h2 style="margin:0;">⚙️ Generelle indstillinger</h2>
-            <span class="badge badge-neutral mono">v69</span>
+            <span class="badge badge-neutral mono">v70</span>
           </div>
           <div class="help-text mt-4">Backup, rapport-logo, Firebase Cloud (<code>force_workspaces</code>) &amp; Papirkurv</div>
         </div>
@@ -348,6 +348,15 @@
           </div>
           <label class="checkbox-inline" style="font-weight:700;">
             <input type="checkbox" id="settingsShowExamplesToggle" checked /> Vis eksempler
+          </label>
+        </div>
+        <div class="flex-between mb-12" style="padding-top:8px;border-top:1px dashed var(--border-color);">
+          <div>
+            <strong>⚡ Direkte måling med AccuPower Lab (<code>vih-accupower</code>)</strong>
+            <div class="help-text">Viser knappen <em>"⚡ Mål på kraftplatform"</em> på kraftplatform-tests og modtager målinger direkte. Slå fra hvis du kun vil uploade <code>.acp</code>-filer.</div>
+          </div>
+          <label class="checkbox-inline" style="font-weight:700;">
+            <input type="checkbox" id="settingsEnableAccuPowerBridgeToggle" checked /> Aktivér live-integration
           </label>
         </div>
         <div class="logo-preview-card mb-12">
@@ -466,6 +475,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/app.js?v=69"></script>
+  <script type="module" src="js/app.js?v=70"></script>
 </body>
 </html>

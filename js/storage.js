@@ -1,5 +1,5 @@
 // js/storage.js — Local-First State, Springmåtte vs. Kraftplatform-katalog, Yo-Yo Trin/Shuttle-omregning, Jump & Reach varianter & Forsøg pr. test (v3)
-import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "./acp-parser.js?v=69";
+import { analyzeForceTrial, decodeCompactSeries, diagnoseForceTrialQuality, pickBestForceTrial } from "./acp-parser.js?v=70";
 
 export const STORAGE_KEY = "force_lab_state_v1";
 export const APP_ID = "vih-kraft-test-lab";
@@ -605,7 +605,8 @@ export const DEFAULT_LAB_SETTINGS = {
   knownTesters: [],
   dismissedMergePairs: [],
   doNotMergeIds: [],
-  showExamples: true
+  showExamples: true,
+  enableAccuPowerBridge: true
 };
 
 export function uid(prefix = "id") {
@@ -1083,7 +1084,7 @@ export function recomputeTestSessionMetrics(session, labSettings = null) {
         analysisRes = analyzeForceTrial(tr, {
           bodyMassKg: bw || tr.bodyMassKg || 60,
           heightMode: session.heightMode || "flight",
-          addBodyWeight: Boolean(session.imtpAddBodyWeight),
+          addBodyWeight: tr.source === "accupower-lab" ? false : Boolean(session.imtpAddBodyWeight),
           moduleId: modId
         });
         if (analysisRes) {
@@ -1091,10 +1092,52 @@ export function recomputeTestSessionMetrics(session, labSettings = null) {
           tr.markers = analysisRes.markers;
         }
       }
-      tr.quality = diagnoseForceTrialQuality(tr, analysisRes, {
-        moduleId: modId,
-        bodyMassKg: bw || tr.bodyMassKg || effBw
-      });
+      // Bevar direkte nøgletal fra AccuPower Lab (medmindre brugeren manuelt har flyttet t0 på kurven)
+      if (tr.externalMetrics && typeof tr.externalMetrics === "object" && (tr.customOnsetSec === null || tr.customOnsetSec === undefined)) {
+        tr.metrics = tr.metrics || {};
+        for (const [ek, ev] of Object.entries(tr.externalMetrics)) {
+          if (ev !== undefined && ev !== null && Number.isFinite(Number(ev))) {
+            // Respektér Svævetid vs. Impuls-valg på hop med rå kurvedata
+            if (analysisRes && (session.heightMode || "flight") === "acp2" && /_height$/.test(ek)) continue;
+            tr.metrics[ek] = Number(ev);
+          }
+        }
+      }
+
+      let qDiag = (Array.isArray(tr.rowsEncoded) && tr.rowsEncoded.length)
+        ? diagnoseForceTrialQuality(tr, analysisRes, {
+            moduleId: modId,
+            bodyMassKg: bw || tr.bodyMassKg || effBw
+          })
+        : { status: "clean", hasCritical: false, hasWarn: false, issues: [] };
+
+      if (tr.externalQuality && typeof tr.externalQuality === "object") {
+        const extIssues = Array.isArray(tr.externalQuality.issues) ? tr.externalQuality.issues : [];
+        const seenLow = new Set((qDiag.issues || []).map((x) => String(x.text || "").toLowerCase()));
+        const mergedIssues = [...(qDiag.issues || [])];
+        for (const iss of extIssues) {
+          if (!iss?.text) continue;
+          const sev = (iss.severity === "error" || iss.severity === "critical") ? "critical" : "warn";
+          if (!seenLow.has(iss.text.toLowerCase())) {
+            seenLow.add(iss.text.toLowerCase());
+            mergedIssues.push({
+              severity: sev,
+              code: iss.code || "accupower_qc",
+              text: iss.text,
+              shortBadge: "AccuPower QC"
+            });
+          }
+        }
+        const hasCritical = mergedIssues.some((x) => x.severity === "critical") || tr.externalQuality.status === "error";
+        const hasWarn = mergedIssues.some((x) => x.severity === "warn") || (!hasCritical && tr.externalQuality.status === "warn");
+        qDiag = {
+          status: hasCritical ? "critical" : hasWarn ? "warn" : "clean",
+          hasCritical,
+          hasWarn,
+          issues: mergedIssues
+        };
+      }
+      tr.quality = qDiag;
     }
 
     const primFieldDef = modDef?.fields?.find((f) => f.key === primKey);
@@ -1669,7 +1712,8 @@ export function ensureLabSettings(state) {
         : [...DEFAULT_TEAM_CATEGORIES],
       customTestModules: Array.isArray(state.labSettings.customTestModules) ? state.labSettings.customTestModules : [],
       dismissedMergePairs: Array.isArray(state.labSettings.dismissedMergePairs) ? state.labSettings.dismissedMergePairs : [],
-      doNotMergeIds: Array.isArray(state.labSettings.doNotMergeIds) ? state.labSettings.doNotMergeIds : []
+      doNotMergeIds: Array.isArray(state.labSettings.doNotMergeIds) ? state.labSettings.doNotMergeIds : [],
+      enableAccuPowerBridge: state.labSettings.enableAccuPowerBridge !== false
     };
   }
   if (!state.trash) state.trash = { athletes: [], tests: [], rounds: [] };
@@ -4139,7 +4183,7 @@ export function summarizeBackupJson(obj) {
   };
 }
 
-export function stampBackupEnvelope(stateObj, appVersion = "v69") {
+export function stampBackupEnvelope(stateObj, appVersion = "v70") {
   const cleanCopy = { ...(stateObj || {}) };
   delete cleanCopy._storedInIndexedDb;
   delete cleanCopy._isUnsavedSeedFallback;

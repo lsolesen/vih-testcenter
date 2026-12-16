@@ -1,5 +1,5 @@
 // js/tag-picker.js — Hurtig, søgbar og hierarkisk Tag-/Hold-vælger (v54: mapper øverst, fuld liste uden 120-klip, og over-tags følger altid med i søgeresultater!)
-import { buildHierarchicalTagOptions, getNestedTagAncestors, normalizeNestedTagPath } from "./storage.js?v=69";
+import { buildHierarchicalTagOptions, getNestedTagAncestors, normalizeNestedTagPath } from "./storage.js?v=70";
 
 function esc(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
